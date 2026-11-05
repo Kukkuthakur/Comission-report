@@ -38,13 +38,24 @@ DEFAULT_PERIOD = default_period_text()
 
 
 def update_period_from_data():
-    """Callback to update the period text BEFORE the widget re-renders."""
-    if "df_cache" in st.session_state and st.session_state.df_cache is not None:
-        df = st.session_state.df_cache
-        data_period = period_from_dates(df["BillDate"])
-        # Only auto-override if the user hasn't manually typed a custom period
-        if st.session_state.get("period_text_input") in ("", DEFAULT_PERIOD):
-            st.session_state["period_text_input"] = data_period
+    """
+    Callback that runs BEFORE the script re-executes (fires on Generate click).
+    It parses the raw source file and writes the derived period into
+    st.session_state so the next rerun picks it up.
+    """
+    raw_bytes = st.session_state.get("raw_bytes")
+    source_name = st.session_state.get("source_name", "file.xls")
+    if not raw_bytes:
+        return
+    try:
+        df = load_source(raw_bytes, source_name)
+    except Exception:
+        return
+    if df.empty or "BillDate" not in df.columns:
+        return
+    data_period = period_from_dates(df["BillDate"])
+    if data_period:
+        st.session_state["period_text_input"] = data_period
 
 
 ROWS_PER_PAGE  = 38
@@ -174,7 +185,7 @@ def load_source(raw_bytes, filename="file.xls"):
     # Capture the original Rate column before dropping it, so we can audit it later
     if "Rate" in df.columns:
         df["_orig_file_rate"] = df["Rate"].apply(clean_money)
-        
+
     for c in ["Rate", "Profit"]:
         if c in df.columns:
             df = df.drop(columns=[c])
@@ -563,7 +574,7 @@ if "df_cache"    not in st.session_state: st.session_state.df_cache    = None
 if "period_text_input" not in st.session_state:
     st.session_state["period_text_input"] = default_period_text()
 
-period_text = st.text_input("Report period", key="period_text_input")
+st.text_input("Report period", key="period_text_input")
 
 st.subheader("Option 1 — Upload")
 uploaded = st.file_uploader("Choose your Excel file",
@@ -576,6 +587,7 @@ if uploaded is not None:
         st.session_state.source_name = uploaded.name
         st.session_state.report_buf  = None
         st.session_state.df_cache    = None
+        st.session_state["period_text_input"] = DEFAULT_PERIOD
         st.session_state.pop("_referrer_dataset_id", None)
 
 st.subheader("Option 2 — Google Drive / Sheets link")
@@ -593,6 +605,7 @@ if st.button("Fetch from Drive", key="fetch_drive_btn"):
                 st.session_state.source_name = "drive_file.xls"
                 st.session_state.report_buf  = None
                 st.session_state.df_cache    = None
+                st.session_state["period_text_input"] = DEFAULT_PERIOD
                 st.session_state.pop("_referrer_dataset_id", None)
                 st.success("File fetched successfully.")
             except Exception as e:
@@ -626,7 +639,7 @@ if st.session_state.raw_bytes is not None:
                 st.warning("No rows found after cleaning. Check your file.")
                 st.stop()
 
-            period_text = st.session_state["period_text_input"]
+            period_text = st.session_state.get("period_text_input") or default_period_text()
 
             ref_groups = sorted(
                 df.groupby("ReferBy", sort=False),
@@ -652,10 +665,10 @@ if st.session_state.raw_bytes is not None:
             anomalies = []
             if "_orig_file_rate" in df.columns:
                 df_audit = df.copy()
-                
+
                 # Find mathematically different rates
                 diff_mask = (df_audit["_orig_file_rate"] - df_audit["Rate"]).abs() > 0.01
-                
+
                 if diff_mask.any():
                     anomaly_df = df_audit[diff_mask].copy()
                     anomaly_df = anomaly_df.rename(columns={
@@ -664,10 +677,10 @@ if st.session_state.raw_bytes is not None:
                         "ReferBy": "Referrer"
                     })
                     anomalies = anomaly_df[
-                        ["Referrer", "BillDate", "PatientName", "TestName", 
+                        ["Referrer", "BillDate", "PatientName", "TestName",
                          "CutRate", "DiscPercent", "File_Rate", "App_Rate"]
                     ].to_dict("records")
-                    
+
                 # Clean up the helper column so it doesn't show in the app UI
                 df = df.drop(columns=["_orig_file_rate"])
 
@@ -689,7 +702,7 @@ if st.session_state.raw_bytes is not None:
 if st.session_state.report_buf is not None:
     s = st.session_state.summary
     st.success(f"✅ Loaded **{s['rows']}** rows across **{s['referrers']}** referrers "
-               f"— period **{s.get('period', period_text)}**.")
+               f"— period **{s.get('period', st.session_state.get('period_text_input', ''))}**.")
     st.metric("Computed total Rate (₹)", f"{s['total_rate']:,.0f}")
 
     if s.get("anomalies"):
@@ -835,7 +848,8 @@ if st.session_state.df_cache is not None:
                     wb_one = build_individual_workbook(
                         selected,
                         df_one,
-                        st.session_state["period_text_input"],
+                        period_from_dates(df["BillDate"])
+                        or st.session_state.get("period_text_input", default_period_text()),
                     )
                     buf_one = io.BytesIO()
                     wb_one.save(buf_one)
