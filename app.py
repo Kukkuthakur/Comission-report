@@ -54,8 +54,13 @@ def update_period_from_data():
     if df.empty or "BillDate" not in df.columns:
         return
     data_period = period_from_dates(df["BillDate"])
-    if data_period:
-        st.session_state["period_text_input"] = data_period
+    if data_period and data_period != st.session_state.get("period_text_input"):
+        try:
+            st.session_state["period_text_input"] = data_period
+        except Exception:
+            # Should not happen because on_change callbacks run pre-widget,
+            # but guard just in case to avoid crashing the whole app.
+            pass
 
 
 ROWS_PER_PAGE  = 38
@@ -574,8 +579,14 @@ if "df_cache"    not in st.session_state: st.session_state.df_cache    = None
 if "period_text_input" not in st.session_state:
     st.session_state["period_text_input"] = default_period_text()
 
-st.text_input("Report period", key="period_text_input")
+# Apply any pending period reset BEFORE the widget renders.
+# (Streamlit forbids assigning to a widget key after the widget has run
+#  in the same script execution.)
+if st.session_state.pop("_reset_period_pending", False):
+    st.session_state["period_text_input"] = DEFAULT_PERIOD
+    st.rerun()
 
+st.text_input("Report period", key="period_text_input")
 st.subheader("Option 1 — Upload")
 uploaded = st.file_uploader("Choose your Excel file",
                             type=["xls", "xlsx", "html", "htm"],
@@ -587,7 +598,7 @@ if uploaded is not None:
         st.session_state.source_name = uploaded.name
         st.session_state.report_buf  = None
         st.session_state.df_cache    = None
-        st.session_state["period_text_input"] = DEFAULT_PERIOD
+        st.session_state["_reset_period_pending"] = True
         st.session_state.pop("_referrer_dataset_id", None)
 
 st.subheader("Option 2 — Google Drive / Sheets link")
@@ -605,7 +616,7 @@ if st.button("Fetch from Drive", key="fetch_drive_btn"):
                 st.session_state.source_name = "drive_file.xls"
                 st.session_state.report_buf  = None
                 st.session_state.df_cache    = None
-                st.session_state["period_text_input"] = DEFAULT_PERIOD
+                st.session_state["_reset_period_pending"] = True
                 st.session_state.pop("_referrer_dataset_id", None)
                 st.success("File fetched successfully.")
             except Exception as e:
