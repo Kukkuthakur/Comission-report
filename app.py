@@ -58,8 +58,6 @@ def update_period_from_data():
         try:
             st.session_state["period_text_input"] = data_period
         except Exception:
-            # Should not happen because on_change callbacks run pre-widget,
-            # but guard just in case to avoid crashing the whole app.
             pass
 
 
@@ -299,14 +297,14 @@ def pack_referrers(ref_groups):
     return sheets
 
 
-def write_index(ws, ref_groups, sheet_map, period_text):
+def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
     FONT_IDX_TITLE  = Font(name="Calibri", size=14, bold=True)
     FONT_IDX_HEADER = Font(name="Calibri", size=9, bold=True, color="FFFFFF")
     FONT_IDX_BODY   = Font(name="Calibri", size=9)
     FONT_IDX_TOTAL  = Font(name="Calibri", size=9, bold=True)
     FONT_IDX_LINK   = Font(name="Calibri", size=9, color="0563C1", underline="single")
 
-    IDX_HEADERS = ["Referrer", "Lines", "Rate (₹)",
+    IDX_HEADERS = ["S.No", "Referrer", "Lines", "Rate (₹)",
                    "S/A", "F/NF", "D/ND", "ONLINE", "Go"]
 
     ws["A1"] = f"Commission Report Index — {period_text}"
@@ -314,14 +312,14 @@ def write_index(ws, ref_groups, sheet_map, period_text):
     ws.merge_cells("A1:Q1")
     ws.row_dimensions[1].height = 20
 
-    table_starts = [1, 10]
+    table_starts = [1, 11]
 
-    block_widths = [26, 7, 11, 6, 7, 7, 9, 5]
+    block_widths = [5, 26, 7, 11, 6, 7, 7, 9, 5]
     col_widths = {}
     for start in table_starts:
         for off, w in enumerate(block_widths):
             col_widths[start + off] = w
-    col_widths[9] = 2
+    col_widths[10] = 2
     for c, w in col_widths.items():
         ws.column_dimensions[get_column_letter(c)].width = w
 
@@ -348,22 +346,26 @@ def write_index(ws, ref_groups, sheet_map, period_text):
         r = start_row
         for name, g in group:
             sn, fr = sheet_map[name]
+            serial = serial_map.get(name, "")
 
-            c = ws.cell(row=r, column=start_col, value=name)
-            c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = LEFT
-
-            c = ws.cell(row=r, column=start_col + 1, value=len(g))
+            c = ws.cell(row=r, column=start_col, value=serial)
             c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = CENTER
 
-            c = ws.cell(row=r, column=start_col + 2, value=float(g["Rate"].sum()))
+            c = ws.cell(row=r, column=start_col + 1, value=name)
+            c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = LEFT
+
+            c = ws.cell(row=r, column=start_col + 2, value=len(g))
+            c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = CENTER
+
+            c = ws.cell(row=r, column=start_col + 3, value=float(g["Rate"].sum()))
             c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = RIGHT
             c.number_format = "#,##0"
 
-            for i in range(3, 7):
+            for i in range(4, 8):
                 c = ws.cell(row=r, column=start_col + i, value=None)
                 c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = CENTER
 
-            link = ws.cell(row=r, column=start_col + 7, value="►")
+            link = ws.cell(row=r, column=start_col + 8, value="►")
             link.hyperlink = f"#'{sn}'!A{fr}"
             link.font = FONT_IDX_LINK; link.border = BORDER; link.alignment = CENTER
 
@@ -372,22 +374,25 @@ def write_index(ws, ref_groups, sheet_map, period_text):
             grand_items += len(g)
             r += 1
 
-        c = ws.cell(row=r, column=start_col, value="SUBTOTAL")
+        c = ws.cell(row=r, column=start_col, value="")
+        c.fill = FILL_TOTAL; c.border = BORDER
+
+        c = ws.cell(row=r, column=start_col + 1, value="SUBTOTAL")
         c.font = FONT_IDX_TOTAL; c.fill = FILL_TOTAL
         c.border = BORDER; c.alignment = LEFT
 
-        c = ws.cell(row=r, column=start_col + 1,
+        c = ws.cell(row=r, column=start_col + 2,
                     value=sum(len(g) for _, g in group))
         c.font = FONT_IDX_TOTAL; c.fill = FILL_TOTAL
         c.border = BORDER; c.alignment = CENTER
 
-        c = ws.cell(row=r, column=start_col + 2,
+        c = ws.cell(row=r, column=start_col + 3,
                     value=sum(float(g["Rate"].sum()) for _, g in group))
         c.font = FONT_IDX_TOTAL; c.fill = FILL_TOTAL
         c.border = BORDER; c.alignment = RIGHT
         c.number_format = "#,##0"
 
-        for i in range(3, 8):
+        for i in range(4, 9):
             c = ws.cell(row=r, column=start_col + i)
             c.fill = FILL_TOTAL; c.border = BORDER
 
@@ -396,12 +401,12 @@ def write_index(ws, ref_groups, sheet_map, period_text):
     ws.cell(row=last_row + 1, column=2, value=grand_items)
     c = ws.cell(row=last_row + 1, column=3, value=grand_total)
     c.number_format = "#,##0"
-    for j in range(1, 9):
+    for j in range(1, 10):
         cc = ws.cell(row=last_row + 1, column=j)
         cc.font = FONT_IDX_TOTAL
         cc.fill = FILL_TOTAL
         cc.border = BORDER
-        cc.alignment = CENTER if j in (2, 4, 5, 6, 7, 8) else (LEFT if j == 1 else RIGHT)
+        cc.alignment = CENTER if j in (3, 5, 6, 7, 8, 9) else (LEFT if j in (1, 2) else RIGHT)
     ws.row_dimensions[last_row + 1].height = 14
 
     ws.freeze_panes = "A3"
@@ -416,10 +421,10 @@ def write_index(ws, ref_groups, sheet_map, period_text):
     ws.page_margins.top = 0.4
     ws.page_margins.bottom = 0.4
     ws.print_options.horizontalCentered = True
-    ws.print_area = f"A1:Q{last_row + 1}"
+    ws.print_area = f"A1:R{last_row + 1}"
 
 
-def write_block(ws, start_row, referrer, df, period_text):
+def write_block(ws, start_row, referrer, df, period_text, serial=""):
     r = start_row
 
     ws.cell(row=r, column=1, value=referrer)
@@ -435,7 +440,8 @@ def write_block(ws, start_row, referrer, df, period_text):
     ws.row_dimensions[r].height = 14
     r += 1
 
-    ws.cell(row=r, column=1, value=period_text)
+    period_display = f"{serial}. {period_text}" if serial != "" else period_text
+    ws.cell(row=r, column=1, value=period_display)
     ws.cell(row=r, column=1).font = FONT_PERIOD
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=9)
     ws.row_dimensions[r].height = 12
@@ -506,6 +512,10 @@ def build_workbook(df, ref_groups, packed, period_text):
     idx = wb.create_sheet("Index")
     sheet_map = {}
 
+    # Serial numbers follow the same order as ref_groups (which is the
+    # Index-page order — descending total rate).
+    serial_map = {name: i + 1 for i, (name, _) in enumerate(ref_groups)}
+
     for sn, group in packed:
         ws = wb.create_sheet(sn)
         for i, w in enumerate(COL_WIDTHS, 1):
@@ -527,14 +537,17 @@ def build_workbook(df, ref_groups, packed, period_text):
 
         row = 1
         for referrer, g in group:
-            row, hr = write_block(ws, row, referrer, g, period_text)
+            row, hr = write_block(
+                ws, row, referrer, g, period_text,
+                serial=serial_map.get(referrer, ""),
+            )
             sheet_map[referrer] = (sn, hr - 2)
 
-    write_index(idx, ref_groups, sheet_map, period_text)
+    write_index(idx, ref_groups, sheet_map, period_text, serial_map)
     return wb
 
 
-def build_individual_workbook(referrer, df_one, period_text):
+def build_individual_workbook(referrer, df_one, period_text, serial=""):
     wb = Workbook()
     ws = wb.active
     safe_name = re.sub(r"[\[\]:*?/\\]", "-", str(referrer))[:31]
@@ -555,7 +568,7 @@ def build_individual_workbook(referrer, df_one, period_text):
     ws.page_margins.bottom = 0.4
     ws.print_title_rows = "1:3"
 
-    write_block(ws, 1, referrer, df_one, period_text)
+    write_block(ws, 1, referrer, df_one, period_text, serial=serial)
     return wb
 
 
@@ -587,6 +600,7 @@ if st.session_state.pop("_reset_period_pending", False):
     st.rerun()
 
 st.text_input("Report period", key="period_text_input")
+
 st.subheader("Option 1 — Upload")
 uploaded = st.file_uploader("Choose your Excel file",
                             type=["xls", "xlsx", "html", "htm"],
@@ -856,11 +870,22 @@ if st.session_state.df_cache is not None:
                             use_container_width=True,
                         )
 
+                    # Derive serial from the same sort order used on the Index page.
+                    _sorted_all = sorted(
+                        df.groupby("ReferBy", sort=False),
+                        key=lambda x: x[1]["Rate"].sum(),
+                        reverse=True,
+                    )
+                    _serial = next(
+                        (i + 1 for i, (n, _) in enumerate(_sorted_all) if n == selected),
+                        "",
+                    )
                     wb_one = build_individual_workbook(
                         selected,
                         df_one,
                         period_from_dates(df["BillDate"])
                         or st.session_state.get("period_text_input", default_period_text()),
+                        serial=_serial,
                     )
                     buf_one = io.BytesIO()
                     wb_one.save(buf_one)
