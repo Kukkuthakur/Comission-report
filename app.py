@@ -131,8 +131,10 @@ def parse_date(v):
 
 
 def compute_rate(cut, disc, amb):
-    a = amb if amb == 100 else 0
-    return max(cut - disc - a, 0.0)
+    # Ambulance charges are borne by the lab and are NOT deducted from
+    # the referrer's commission. They are shown on the statement for
+    # transparency only. Rate = Percent Cut − Discount (floored at 0).
+    return max(cut - disc, 0.0)
 
 
 def load_source(raw_bytes, filename="file.xls"):
@@ -298,11 +300,12 @@ def pack_referrers(ref_groups):
 
 
 def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
-    FONT_IDX_TITLE  = Font(name="Calibri", size=14, bold=True)
-    FONT_IDX_HEADER = Font(name="Calibri", size=9, bold=True, color="FFFFFF")
-    FONT_IDX_BODY   = Font(name="Calibri", size=9)
-    FONT_IDX_TOTAL  = Font(name="Calibri", size=9, bold=True)
-    FONT_IDX_LINK   = Font(name="Calibri", size=9, color="0563C1", underline="single")
+    # Fonts bumped +2pt (9 -> 11) for legibility; row heights scaled up.
+    FONT_IDX_TITLE  = Font(name="Calibri", size=16, bold=True)
+    FONT_IDX_HEADER = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    FONT_IDX_BODY   = Font(name="Calibri", size=11)
+    FONT_IDX_TOTAL  = Font(name="Calibri", size=11, bold=True)
+    FONT_IDX_LINK   = Font(name="Calibri", size=11, color="0563C1", underline="single")
 
     IDX_HEADERS = ["S.No", "Referrer", "Lines", "Rate (₹)",
                    "S/A", "F/NF", "D/ND", "ONLINE", "Go"]
@@ -310,11 +313,12 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
     ws["A1"] = f"Commission Report Index — {period_text}"
     ws["A1"].font = FONT_IDX_TITLE
     ws.merge_cells("A1:Q1")
-    ws.row_dimensions[1].height = 20
+    ws.row_dimensions[1].height = 24
 
     table_starts = [1, 11]
 
-    block_widths = [5, 26, 7, 11, 6, 7, 7, 9, 5]
+    # Slightly wider columns so 11pt text doesn't wrap excessively.
+    block_widths = [6, 28, 8, 12, 6, 8, 8, 10, 5]
     col_widths = {}
     for start in table_starts:
         for off, w in enumerate(block_widths):
@@ -341,7 +345,7 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
             c.fill = FILL_HEADER
             c.alignment = CENTER
             c.border = BORDER
-        ws.row_dimensions[header_row].height = 14
+        ws.row_dimensions[header_row].height = 17
 
         r = start_row
         for name, g in group:
@@ -369,7 +373,7 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
             link.hyperlink = f"#'{sn}'!A{fr}"
             link.font = FONT_IDX_LINK; link.border = BORDER; link.alignment = CENTER
 
-            ws.row_dimensions[r].height = 11
+            ws.row_dimensions[r].height = 14
             grand_total += float(g["Rate"].sum())
             grand_items += len(g)
             r += 1
@@ -407,7 +411,7 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
         cc.fill = FILL_TOTAL
         cc.border = BORDER
         cc.alignment = CENTER if j in (3, 5, 6, 7, 8, 9) else (LEFT if j in (1, 2) else RIGHT)
-    ws.row_dimensions[last_row + 1].height = 14
+    ws.row_dimensions[last_row + 1].height = 17
 
     ws.freeze_panes = "A3"
 
@@ -459,7 +463,8 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
 
     for i, (_, row) in enumerate(df.iterrows(), 1):
         amb = row["Ambulance"]
-        amb_disp = -100 if amb and amb != 0 else ""
+        # Show the actual ambulance charge (not deducted from Rate).
+        amb_disp = amb if amb else ""
         test_name = str(row["TestName"])
         test_font = FONT_BODY_SM if len(test_name) > LONG_TEST_CHARS else FONT_BODY
 
@@ -686,13 +691,29 @@ if st.session_state.raw_bytes is not None:
 
             computed_total = float(df["Rate"].sum())
 
-            # Anomaly detection: compare source Rate to calculated Rate using a unique key
+            # Anomaly detection: compare the source file's Rate against the
+            # expected commission. Because ambulance is no longer deducted,
+            # a row is only flagged when the source Rate matches NEITHER the
+            # new rule (no ambulance deduction) nor the old rule (ambulance
+            # deducted when exactly 100). That way the intentional formula
+            # change does not produce false positives, while genuine data
+            # entry errors still surface.
             anomalies = []
             if "_orig_file_rate" in df.columns:
                 df_audit = df.copy()
 
-                # Find mathematically different rates
-                diff_mask = (df_audit["_orig_file_rate"] - df_audit["Rate"]).abs() > 0.01
+                amb_comp = df_audit["Ambulance"].apply(
+                    lambda a: 100.0 if a == 100 else 0.0
+                )
+                legacy_rate = (
+                    df_audit["CutRate"] - df_audit["DiscPercent"] - amb_comp
+                ).clip(lower=0)
+                new_rate = df_audit["Rate"]
+                orig = df_audit["_orig_file_rate"]
+
+                diff_new = (orig - new_rate).abs() > 0.01
+                diff_legacy = (orig - legacy_rate).abs() > 0.01
+                diff_mask = diff_new & diff_legacy  # matches neither rule
 
                 if diff_mask.any():
                     anomaly_df = df_audit[diff_mask].copy()
@@ -733,7 +754,8 @@ if st.session_state.report_buf is not None:
     if s.get("anomalies"):
         st.error(f"⚠️ **Calculation Anomaly Detected!** The app found "
                  f"**{len(s['anomalies'])}** rows where the source file's "
-                 f"Rate differs from our calculated Rate.")
+                 f"Rate does not match the expected commission (it matches "
+                 f"neither the old nor the new ambulance rule).")
         with st.expander("🔍 View Anomaly Rows", expanded=True):
             st.dataframe(pd.DataFrame(s["anomalies"]),
                          use_container_width=True, hide_index=True)
@@ -901,4 +923,6 @@ if st.session_state.df_cache is not None:
                     )
 
 st.divider()
-st.caption("Rate = PercentCut − Disc − Ambulance (ambulance only when 100), floored at 0.")
+st.caption("Rate = Percent Cut − Discount, floored at 0. Ambulance charges "
+           "are shown for reference only and are NOT deducted from the "
+           "referrer's commission.")
