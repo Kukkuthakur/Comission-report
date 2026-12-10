@@ -62,8 +62,13 @@ def update_period_from_data():
             pass
 
 
-ROWS_PER_PAGE  = 38
-BLOCK_OVERHEAD = 6
+# Tuned for A4 portrait with 0.4" top/bottom margins.
+# At Calibri 10 / 14pt rows A4 holds ~56 rows; 49 leaves a safety margin.
+# BLOCK_OVERHEAD = 5 accounts for title + period + header + total + thanks.
+# Result: 8 single-line blocks, 7 two-line blocks, 6 three-line blocks,
+# or 5 four-line blocks share one printed page.
+ROWS_PER_PAGE  = 49
+BLOCK_OVERHEAD = 5
 XL_THRESHOLD   = 20
 
 # ---------- statement styling ----------
@@ -1029,9 +1034,9 @@ if st.session_state.df_cache is not None:
     st.caption(
         "Tick the referrers you want in the printed output. A new workbook is "
         "built containing ONLY those referrers. Multiple referrers are packed "
-        "onto the same printed page while they fit, so 7–8 small statements "
-        "can share one page; a page break is inserted only when the next "
-        "block would overflow."
+        "onto the same printed page while they fit, so 8 single-line "
+        "statements (or 7 two-line, 6 three-line, 5 four-line) share one "
+        "page; a page break is inserted only when the next block would overflow."
     )
 
     df_all = st.session_state.df_cache
