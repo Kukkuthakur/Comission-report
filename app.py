@@ -362,15 +362,12 @@ def load_source(raw_bytes, filename="file.xls"):
             if s > best_score:
                 best_df, best_score, best_name = candidate, s, sheet
 
-        if best_df is None or best_score < 3:
-            # Maybe the best sheet is a single-column dump; that's fine — the
-            # dump parser below handles it.
-            if best_df is None:
-                raise ValueError(
-                    "Could not find a data sheet in this workbook.\n"
-                    "If you uploaded the *output* report, upload the flat "
-                    "*source* file instead."
-                )
+        if best_df is None:
+            raise ValueError(
+                "Could not find a data sheet in this workbook.\n"
+                "If you uploaded the *output* report, upload the flat "
+                "*source* file instead."
+            )
         df = best_df
 
     df.columns = [str(c).strip() for c in df.columns]
@@ -754,9 +751,16 @@ def _setup_statement_sheet(ws, single_block_sheet=False):
         ws.print_title_rows = "1:3"
 
 
-def _build_workbook(chosen_groups, period_text):
+def _build_workbook(chosen_groups, period_text, pack_multiple_per_page=True):
     """
     Core builder used by BOTH the full report and the filtered report.
+
+    pack_multiple_per_page=True  → blocks share a printed page while they fit
+                                   within ROWS_PER_PAGE; a page break is
+                                   inserted only when the next block would
+                                   overflow. (Used by the filtered report.)
+    pack_multiple_per_page=False → every block gets its own printed page.
+                                   (Used by the full combined report.)
     """
     packed = pack_referrers(chosen_groups)
     serial_map = {name: i + 1 for i, (name, _) in enumerate(chosen_groups)}
@@ -770,30 +774,42 @@ def _build_workbook(chosen_groups, period_text):
         ws = wb.create_sheet(sn)
         _setup_statement_sheet(ws, single_block_sheet=(len(group) == 1))
 
-        row = 1
+        row = 1              # next free row in the sheet
+        page_used = 0        # rows consumed on the current printed page
+
         for idx_in_group, (referrer, g) in enumerate(group):
+            block_height = BLOCK_OVERHEAD + len(g)
+
+            if pack_multiple_per_page:
+                # Start a new page only if this block won't fit on the
+                # current page AND the page already has content.
+                if page_used > 0 and page_used + block_height > ROWS_PER_PAGE:
+                    ws.row_breaks.append(Break(id=row - 1))
+                    page_used = 0
+            else:
+                # One block per page: break before every block except the first.
+                if idx_in_group > 0:
+                    ws.row_breaks.append(Break(id=row - 1))
+                    page_used = 0
+
             row, hr = write_block(
                 ws, row, referrer, g, period_text,
                 serial=serial_map.get(referrer, ""),
             )
             sheet_map[referrer] = (sn, hr - 2)
-
-            # Force a printed page break before the next block so that
-            # "print pages 1..N" maps to whole referrer statements.
-            if idx_in_group < len(group) - 1:
-                ws.row_breaks.append(Break(id=row - 1))
+            page_used += block_height
 
     write_index(idx, chosen_groups, sheet_map, period_text, serial_map)
     return wb
 
 
 def build_workbook(df, ref_groups, packed, period_text):
-    """Full combined report (all referrers)."""
-    return _build_workbook(ref_groups, period_text)
+    """Full combined report — one block per printed page (unchanged)."""
+    return _build_workbook(ref_groups, period_text, pack_multiple_per_page=False)
 
 
 def build_workbook_for_selection(df, ref_groups, period_text, selected_names=None):
-    """Workbook containing ONLY the referrers in selected_names."""
+    """Filtered report — pack multiple referrers onto one printed page when they fit."""
     if selected_names is None:
         chosen = ref_groups
     else:
@@ -803,7 +819,7 @@ def build_workbook_for_selection(df, ref_groups, period_text, selected_names=Non
     if not chosen:
         raise ValueError("No referrers selected.")
 
-    return _build_workbook(chosen, period_text)
+    return _build_workbook(chosen, period_text, pack_multiple_per_page=True)
 
 
 def build_individual_workbook(referrer, df_one, period_text, serial=""):
@@ -1012,9 +1028,10 @@ if st.session_state.df_cache is not None:
     st.subheader("🖨️ Build a print-ready report for selected referrers")
     st.caption(
         "Tick the referrers you want in the printed output. A new workbook is "
-        "built containing ONLY those referrers (re-packed so page breaks match "
-        "the statements you selected). Use this instead of relying on the "
-        "combined workbook's page numbers."
+        "built containing ONLY those referrers. Multiple referrers are packed "
+        "onto the same printed page while they fit, so 7–8 small statements "
+        "can share one page; a page break is inserted only when the next "
+        "block would overflow."
     )
 
     df_all = st.session_state.df_cache
