@@ -8,6 +8,7 @@ import streamlit as st
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.pagebreak import Break
 
 
 # ---------------------------------------------------------------
@@ -137,6 +138,200 @@ def compute_rate(cut, disc, amb):
     return max(cut - disc, 0.0)
 
 
+# ------------------------------------------------------------------
+# Single-column dump parser
+# ------------------------------------------------------------------
+_REFNO_RE   = re.compile(r"^[A-Z]{2,6}\d{4,8}$")
+_MOBILE_RE  = re.compile(r"^\d{10}$")
+_AMB_RE     = re.compile(r"^\d{1,4}(?:\.\d{1,2})?$")
+_AGE_RE     = re.compile(r"^(?:\d+\s*Years?(?:\s+\d+\s*Months?)?|\d+\s*Months?)$",
+                         re.IGNORECASE)
+_DATE_RE    = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$")
+_MONEY_RE   = re.compile(r"^₹?-?\d+(?:\.\d+)?$")
+_PROFIT_RE  = re.compile(r"^₹(-?\d+(?:\.\d+)?)$")
+
+# Test-name prefixes used to find the ReferBy/TestName boundary in the
+# glued string. Extend this list if new test names appear.
+TEST_PREFIXES = (
+    "USG ", "X-RAY ", "X RAY ", "TVS", "FOETAL ", "LEVEL ", "SCROTUM",
+    "HIP/", "OBST", "PERIPHERAL ", "11 TO 14 ", "FOLLICULAR ",
+)
+
+
+def _split_dump_row(text):
+    """
+    Split one glued row from Dr_CommissionReport.xls into canonical fields.
+    Layout: RefNo|PatientName|Mobile|Ambulance|Age|BillDate|ReferBy|TestName|
+            PatientRate|DiscPercent|CutRate|Profit
+    Returns a dict or None.
+    """
+    s = str(text).strip()
+    if not s:
+        return None
+
+    m = re.match(r"^([A-Z]{2,6}\d{4,8})(.*)$", s)
+    if not m:
+        return None
+    refno, rest = m.group(1), m.group(2)
+
+    date_match = re.search(r"\b(\d{1,2}/\d{1,2}/\d{2,4})\b", rest)
+    if not date_match:
+        return None
+    billdate = date_match.group(1)
+    left_of_date  = rest[:date_match.start()]
+    right_of_date = rest[date_match.end():]
+
+    # Age: "N Years [M Months]" / "N Months"
+    age = ""
+    age_match = re.search(
+        r"(\d+\s*Years?(?:\s+\d+\s*Months?)?|\d+\s*Months?)\s*$",
+        left_of_date, re.IGNORECASE,
+    )
+    if age_match:
+        age = age_match.group(1).strip()
+        left_of_date = left_of_date[:age_match.start()]
+
+    # Ambulance: small number glued before age
+    amb = "0"
+    amb_match = re.search(r"(\d{1,4}(?:\.\d{1,2})?)\s*$", left_of_date)
+    if amb_match:
+        amb = amb_match.group(1)
+        left_of_date = left_of_date[:amb_match.start()]
+
+    # Mobile: exactly 10 digits
+    mobile = ""
+    mob_match = re.search(r"(\d{10})\s*$", left_of_date)
+    if mob_match:
+        mobile = mob_match.group(1)
+        left_of_date = left_of_date[:mob_match.start()]
+
+    patient_name = left_of_date.strip()
+    if not patient_name:
+        return None
+
+    # Profit: ₹-prefixed at end
+    pm = re.search(r"₹(-?\d+(?:\.\d+)?)\s*$", right_of_date)
+    if not pm:
+        return None
+    profit = pm.group(1)
+    right_of_date = right_of_date[:pm.start()]
+
+    # Trailing three numbers: CutRate, DiscPercent, PatientRate
+    nums = re.findall(r"(\d+(?:\.\d+)?)", right_of_date)
+    if len(nums) < 3:
+        return None
+    cut, disc, patrate = nums[-1], nums[-2], nums[-3]
+
+    tail = right_of_date
+    for _ in range(3):
+        tm = re.search(r"(\d+(?:\.\d+)?)\s*$", tail)
+        tail = tail[:tm.start()]
+    ref_and_test = tail.strip()
+
+    return {
+        "RefNo":       refno,
+        "PatientName": patient_name,
+        "Mobile":      mobile,
+        "Ambulance":   amb,
+        "Age":         age,
+        "BillDate":    billdate,
+        "ReferBy":     ref_and_test,
+        "TestName":    "",
+        "PatientRate": patrate,
+        "DiscPercent": disc,
+        "CutRate":     cut,
+        "Profit":      profit,
+    }
+
+
+def _resolve_referrer_and_test(ref_and_test, known_referrers):
+    """Split glued 'ReferByTestName' using longest known-referrer prefix."""
+    s = ref_and_test.strip()
+    if not known_referrers:
+        return s, ""
+    best = ""
+    for r in known_referrers:
+        if s.upper().startswith(r.upper()) and len(r) > len(best):
+            best = r
+    if best:
+        test = s[len(best):].strip(" .-")
+        return best, test
+    return s, ""
+
+
+def _parse_single_column_dump(df, filename="file.xls"):
+    """Handle sheets where the whole row is one string in column A."""
+    col = df.columns[0]
+    rows = df[col].astype(str).tolist()
+
+    parsed = []
+    for raw in rows:
+        row = _split_dump_row(raw)
+        if row is not None:
+            parsed.append(row)
+
+    if not parsed:
+        raise ValueError(
+            "Could not parse the single-column dump file. Expected field order: "
+            "RefNo|PatientName|Mobile|Ambulance|Age|BillDate|ReferBy|TestName|"
+            "PatientRate|DiscPercent|CutRate|Profit."
+        )
+
+    out = pd.DataFrame(parsed)
+
+    # Build referrer vocabulary: for each row, strip the test-name prefix
+    # from the glued ref_and_test string.
+    known = set()
+    for s in out["ReferBy"]:
+        s = s.strip()
+        upper = s.upper()
+        cut_at = len(s)
+        for p in TEST_PREFIXES:
+            idx = upper.find(p)
+            if 0 < idx < cut_at:
+                cut_at = idx
+        candidate = s[:cut_at].strip(" .-,")
+        if candidate:
+            known.add(candidate)
+
+    resolved = out["ReferBy"].apply(lambda s: _resolve_referrer_and_test(s, known))
+    out["ReferBy"]  = [r for r, _ in resolved]
+    out["TestName"] = [t for _, t in resolved]
+
+    out["BillDate"] = pd.to_datetime(out["BillDate"], dayfirst=True, errors="coerce")
+    out["BillDate"] = out["BillDate"].dt.strftime("%d/%m/%Y")
+
+    for extra in ["Mobile", "Age", "Profit"]:
+        if extra in out.columns:
+            out = out.drop(columns=[extra])
+
+    return out
+
+
+# ------------------------------------------------------------------
+# Source loader
+# ------------------------------------------------------------------
+def _score_sheet(df):
+    """Return how many of the required canonical columns this sheet has."""
+    cols = [str(c).strip() for c in df.columns]
+    aliases = {
+        "PatientName": ["PatientName", "Patient Name"],
+        "BillDate":    ["BillDate", "Bill Date", "Date"],
+        "ReferBy":     ["ReferBy", "Refer By", "Referrer"],
+        "TestName":    ["TestName", "Test Name", "Investigation"],
+        "PatientRate": ["PatientRate", "Patient Rate", "Charge", "Investigation Charge"],
+        "DiscPercent": ["DiscPercent", "Disc", "Discount"],
+        "CutRate":     ["CutRate", "PercentCut", "Percent Cut"],
+        "Ambulance":   ["Ambulance", "Ambulance Charge", "Amb", "AMB",
+                        "Ambulance<br>", "Ambulance\n", "Ambulance "],
+    }
+    score = 0
+    for opts in aliases.values():
+        if any(o in cols for o in opts):
+            score += 1
+    return score
+
+
 def load_source(raw_bytes, filename="file.xls"):
     if isinstance(raw_bytes, str):
         raw_bytes = raw_bytes.encode("utf-8", errors="ignore")
@@ -152,42 +347,71 @@ def load_source(raw_bytes, filename="file.xls"):
     else:
         engine = "xlrd" if filename.lower().endswith(".xls") else "openpyxl"
         try:
-            df = pd.read_excel(io.BytesIO(raw_bytes), engine=engine)
+            xls = pd.ExcelFile(io.BytesIO(raw_bytes), engine=engine)
         except Exception:
             alt = "openpyxl" if engine == "xlrd" else "xlrd"
-            df = pd.read_excel(io.BytesIO(raw_bytes), engine=alt)
+            xls = pd.ExcelFile(io.BytesIO(raw_bytes), engine=alt)
+
+        best_df, best_score, best_name = None, -1, None
+        for sheet in xls.sheet_names:
+            try:
+                candidate = xls.parse(sheet)
+            except Exception:
+                continue
+            s = _score_sheet(candidate)
+            if s > best_score:
+                best_df, best_score, best_name = candidate, s, sheet
+
+        if best_df is None or best_score < 3:
+            # Maybe the best sheet is a single-column dump; that's fine — the
+            # dump parser below handles it.
+            if best_df is None:
+                raise ValueError(
+                    "Could not find a data sheet in this workbook.\n"
+                    "If you uploaded the *output* report, upload the flat "
+                    "*source* file instead."
+                )
+        df = best_df
 
     df.columns = [str(c).strip() for c in df.columns]
 
-    aliases = {
-        "RefNo":       ["RefNo", "Ref No", "Reference"],
-        "PatientName": ["PatientName", "Patient Name"],
-        "BillDate":    ["BillDate", "Bill Date", "Date"],
-        "ReferBy":     ["ReferBy", "Refer By", "Referrer"],
-        "TestName":    ["TestName", "Test Name", "Investigation"],
-        "PatientRate": ["PatientRate", "Patient Rate", "Charge",
-                        "Investigation Charge"],
-        "DiscPercent": ["DiscPercent", "Disc", "Discount"],
-        "CutRate":     ["CutRate", "PercentCut", "Percent Cut"],
-        "Ambulance":   ["Ambulance", "Ambulance Charge", "Amb", "AMB",
-                        "Ambulance<br>", "Ambulance\n", "Ambulance "],
-    }
-    rename = {}
-    for canonical, options in aliases.items():
-        for opt in options:
-            if opt in df.columns and opt != canonical:
-                rename[opt] = canonical
-                break
-    if rename:
-        df = df.rename(columns=rename)
+    # Single glued column → use the dedicated dump parser.
+    if len(df.columns) == 1:
+        df = _parse_single_column_dump(df, filename)
+    else:
+        aliases = {
+            "RefNo":       ["RefNo", "Ref No", "Reference"],
+            "PatientName": ["PatientName", "Patient Name"],
+            "BillDate":    ["BillDate", "Bill Date", "Date"],
+            "ReferBy":     ["ReferBy", "Refer By", "Referrer"],
+            "TestName":    ["TestName", "Test Name", "Investigation"],
+            "PatientRate": ["PatientRate", "Patient Rate", "Charge",
+                            "Investigation Charge"],
+            "DiscPercent": ["DiscPercent", "Disc", "Discount"],
+            "CutRate":     ["CutRate", "PercentCut", "Percent Cut"],
+            "Ambulance":   ["Ambulance", "Ambulance Charge", "Amb", "AMB",
+                            "Ambulance<br>", "Ambulance\n", "Ambulance "],
+        }
+        rename = {}
+        for canonical, options in aliases.items():
+            for opt in options:
+                if opt in df.columns and opt != canonical:
+                    rename[opt] = canonical
+                    break
+        if rename:
+            df = df.rename(columns=rename)
 
     required = ["PatientName", "BillDate", "ReferBy", "TestName",
                 "PatientRate", "DiscPercent", "CutRate", "Ambulance"]
     missing = [c for c in required if c not in df.columns]
     if missing:
-        raise ValueError(f"Missing columns: {missing}\nFound: {list(df.columns)}")
+        raise ValueError(
+            f"Missing columns: {missing}\nFound: {list(df.columns)}\n\n"
+            "If you uploaded the *output* report, please upload the flat "
+            "*source* file instead (the original Dr_CommissionReport export)."
+        )
 
-    # Capture the original Rate column before dropping it, so we can audit it later
+    # Capture the original Rate column before dropping it, so we can audit it.
     if "Rate" in df.columns:
         df["_orig_file_rate"] = df["Rate"].apply(clean_money)
 
@@ -261,6 +485,9 @@ def fetch_from_gdrive(url_or_id):
     return data
 
 
+# ------------------------------------------------------------------
+# Workbook building
+# ------------------------------------------------------------------
 def pack_referrers(ref_groups):
     sheets = []
     small, medium, large, xl = [], [], [], []
@@ -300,7 +527,6 @@ def pack_referrers(ref_groups):
 
 
 def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
-    # Fonts bumped +2pt (9 -> 11) for legibility; row heights scaled up.
     FONT_IDX_TITLE  = Font(name="Calibri", size=16, bold=True)
     FONT_IDX_HEADER = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     FONT_IDX_BODY   = Font(name="Calibri", size=11)
@@ -317,7 +543,6 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
 
     table_starts = [1, 11]
 
-    # Slightly wider columns so 11pt text doesn't wrap excessively.
     block_widths = [6, 28, 8, 12, 6, 8, 8, 10, 5]
     col_widths = {}
     for start in table_starts:
@@ -463,7 +688,6 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
 
     for i, (_, row) in enumerate(df.iterrows(), 1):
         amb = row["Ambulance"]
-        # Show the actual ambulance charge (not deducted from Rate).
         amb_disp = amb if amb else ""
         test_name = str(row["TestName"])
         test_font = FONT_BODY_SM if len(test_name) > LONG_TEST_CHARS else FONT_BODY
@@ -511,53 +735,7 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
     return r, header_row
 
 
-def build_workbook(df, ref_groups, packed, period_text):
-    wb = Workbook()
-    wb.remove(wb.active)
-    idx = wb.create_sheet("Index")
-    sheet_map = {}
-
-    # Serial numbers follow the same order as ref_groups (which is the
-    # Index-page order — descending total rate).
-    serial_map = {name: i + 1 for i, (name, _) in enumerate(ref_groups)}
-
-    for sn, group in packed:
-        ws = wb.create_sheet(sn)
-        for i, w in enumerate(COL_WIDTHS, 1):
-            ws.column_dimensions[get_column_letter(i)].width = w
-
-        ws.page_setup.orientation = "portrait"
-        ws.page_setup.paperSize   = ws.PAPERSIZE_A4
-        ws.page_setup.fitToWidth  = 1
-        ws.page_setup.fitToHeight = 0
-        ws.sheet_properties.pageSetUpPr.fitToPage = True
-        ws.print_options.horizontalCentered = True
-        ws.page_margins.left   = 0.3
-        ws.page_margins.right  = 0.3
-        ws.page_margins.top    = 0.4
-        ws.page_margins.bottom = 0.4
-
-        if len(group) == 1:
-            ws.print_title_rows = "1:3"
-
-        row = 1
-        for referrer, g in group:
-            row, hr = write_block(
-                ws, row, referrer, g, period_text,
-                serial=serial_map.get(referrer, ""),
-            )
-            sheet_map[referrer] = (sn, hr - 2)
-
-    write_index(idx, ref_groups, sheet_map, period_text, serial_map)
-    return wb
-
-
-def build_individual_workbook(referrer, df_one, period_text, serial=""):
-    wb = Workbook()
-    ws = wb.active
-    safe_name = re.sub(r"[\[\]:*?/\\]", "-", str(referrer))[:31]
-    ws.title = safe_name or "Statement"
-
+def _setup_statement_sheet(ws, single_block_sheet=False):
     for i, w in enumerate(COL_WIDTHS, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -571,8 +749,70 @@ def build_individual_workbook(referrer, df_one, period_text, serial=""):
     ws.page_margins.right  = 0.3
     ws.page_margins.top    = 0.4
     ws.page_margins.bottom = 0.4
-    ws.print_title_rows = "1:3"
 
+    if single_block_sheet:
+        ws.print_title_rows = "1:3"
+
+
+def _build_workbook(chosen_groups, period_text):
+    """
+    Core builder used by BOTH the full report and the filtered report.
+    """
+    packed = pack_referrers(chosen_groups)
+    serial_map = {name: i + 1 for i, (name, _) in enumerate(chosen_groups)}
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    idx = wb.create_sheet("Index")
+    sheet_map = {}
+
+    for sn, group in packed:
+        ws = wb.create_sheet(sn)
+        _setup_statement_sheet(ws, single_block_sheet=(len(group) == 1))
+
+        row = 1
+        for idx_in_group, (referrer, g) in enumerate(group):
+            row, hr = write_block(
+                ws, row, referrer, g, period_text,
+                serial=serial_map.get(referrer, ""),
+            )
+            sheet_map[referrer] = (sn, hr - 2)
+
+            # Force a printed page break before the next block so that
+            # "print pages 1..N" maps to whole referrer statements.
+            if idx_in_group < len(group) - 1:
+                ws.row_breaks.append(Break(id=row - 1))
+
+    write_index(idx, chosen_groups, sheet_map, period_text, serial_map)
+    return wb
+
+
+def build_workbook(df, ref_groups, packed, period_text):
+    """Full combined report (all referrers)."""
+    return _build_workbook(ref_groups, period_text)
+
+
+def build_workbook_for_selection(df, ref_groups, period_text, selected_names=None):
+    """Workbook containing ONLY the referrers in selected_names."""
+    if selected_names is None:
+        chosen = ref_groups
+    else:
+        sel = set(selected_names)
+        chosen = [(n, g) for n, g in ref_groups if n in sel]
+
+    if not chosen:
+        raise ValueError("No referrers selected.")
+
+    return _build_workbook(chosen, period_text)
+
+
+def build_individual_workbook(referrer, df_one, period_text, serial=""):
+    wb = Workbook()
+    ws = wb.active
+    safe_name = re.sub(r"[\[\]:*?/\\]", "-", str(referrer))[:31]
+    ws.title = safe_name or "Statement"
+
+    _setup_statement_sheet(ws, single_block_sheet=True)
     write_block(ws, 1, referrer, df_one, period_text, serial=serial)
     return wb
 
@@ -593,13 +833,14 @@ if "source_name" not in st.session_state: st.session_state.source_name = "source
 if "report_buf"  not in st.session_state: st.session_state.report_buf  = None
 if "summary"     not in st.session_state: st.session_state.summary     = None
 if "df_cache"    not in st.session_state: st.session_state.df_cache    = None
+if "selected_referrers" not in st.session_state:
+    st.session_state["selected_referrers"] = set()
+if "selection_buf" not in st.session_state:
+    st.session_state.selection_buf = None
 
 if "period_text_input" not in st.session_state:
     st.session_state["period_text_input"] = default_period_text()
 
-# Apply any pending period reset BEFORE the widget renders.
-# (Streamlit forbids assigning to a widget key after the widget has run
-#  in the same script execution.)
 if st.session_state.pop("_reset_period_pending", False):
     st.session_state["period_text_input"] = DEFAULT_PERIOD
     st.rerun()
@@ -617,6 +858,8 @@ if uploaded is not None:
         st.session_state.source_name = uploaded.name
         st.session_state.report_buf  = None
         st.session_state.df_cache    = None
+        st.session_state.selection_buf = None
+        st.session_state["selected_referrers"] = set()
         st.session_state["_reset_period_pending"] = True
         st.session_state.pop("_referrer_dataset_id", None)
 
@@ -635,6 +878,8 @@ if st.button("Fetch from Drive", key="fetch_drive_btn"):
                 st.session_state.source_name = "drive_file.xls"
                 st.session_state.report_buf  = None
                 st.session_state.df_cache    = None
+                st.session_state.selection_buf = None
+                st.session_state["selected_referrers"] = set()
                 st.session_state["_reset_period_pending"] = True
                 st.session_state.pop("_referrer_dataset_id", None)
                 st.success("File fetched successfully.")
@@ -648,18 +893,6 @@ if st.session_state.raw_bytes is not None:
         with st.spinner("Building report…"):
             try:
                 raw_bytes = st.session_state.raw_bytes
-                if is_html_bytes(raw_bytes):
-                    tables = pd.read_html(io.BytesIO(raw_bytes))
-                    raw_df = max(tables, key=lambda t: t.shape[0] * t.shape[1])
-                else:
-                    engine = "xlrd" if st.session_state.source_name.lower().endswith(".xls") else "openpyxl"
-                    try:
-                        raw_df = pd.read_excel(io.BytesIO(raw_bytes), engine=engine)
-                    except Exception:
-                        alt = "openpyxl" if engine == "xlrd" else "xlrd"
-                        raw_df = pd.read_excel(io.BytesIO(raw_bytes), engine=alt)
-
-                raw_df.columns = [str(c).strip() for c in raw_df.columns]
                 df = load_source(raw_bytes, st.session_state.source_name)
             except Exception as e:
                 st.error(f"Could not read file: {e}")
@@ -691,13 +924,9 @@ if st.session_state.raw_bytes is not None:
 
             computed_total = float(df["Rate"].sum())
 
-            # Anomaly detection: compare the source file's Rate against the
-            # expected commission. Because ambulance is no longer deducted,
-            # a row is only flagged when the source Rate matches NEITHER the
-            # new rule (no ambulance deduction) nor the old rule (ambulance
-            # deducted when exactly 100). That way the intentional formula
-            # change does not produce false positives, while genuine data
-            # entry errors still surface.
+            # Anomaly detection: flag rows where the source Rate matches
+            # neither the new rule (no ambulance deduction) nor the legacy
+            # rule (ambulance deducted when exactly 100).
             anomalies = []
             if "_orig_file_rate" in df.columns:
                 df_audit = df.copy()
@@ -713,7 +942,7 @@ if st.session_state.raw_bytes is not None:
 
                 diff_new = (orig - new_rate).abs() > 0.01
                 diff_legacy = (orig - legacy_rate).abs() > 0.01
-                diff_mask = diff_new & diff_legacy  # matches neither rule
+                diff_mask = diff_new & diff_legacy
 
                 if diff_mask.any():
                     anomaly_df = df_audit[diff_mask].copy()
@@ -727,11 +956,12 @@ if st.session_state.raw_bytes is not None:
                          "CutRate", "DiscPercent", "File_Rate", "App_Rate"]
                     ].to_dict("records")
 
-                # Clean up the helper column so it doesn't show in the app UI
                 df = df.drop(columns=["_orig_file_rate"])
 
             st.session_state.report_buf = buf.getvalue()
             st.session_state.df_cache   = df
+            st.session_state.selection_buf = None
+            st.session_state["selected_referrers"] = set()
             st.session_state.summary = {
                 "rows": int(len(df)),
                 "referrers": int(df["ReferBy"].nunique()),
@@ -761,7 +991,7 @@ if st.session_state.report_buf is not None:
                          use_container_width=True, hide_index=True)
 
     st.download_button(
-        label="⬇️ Download combined report (.xlsx)",
+        label="⬇️ Download combined report (.xlsx) — all referrers",
         data=st.session_state.report_buf,
         file_name="Commission_Report_Output.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -775,6 +1005,204 @@ if st.session_state.report_buf is not None:
             "Total Rate (₹)": [f"{t:,.0f}" for _, _, t in s["top"]],
         })
         st.dataframe(preview, hide_index=True, use_container_width=True)
+
+# ---------------- tick-box referrer selection → filtered print workbook ----------------
+if st.session_state.df_cache is not None:
+    st.divider()
+    st.subheader("🖨️ Build a print-ready report for selected referrers")
+    st.caption(
+        "Tick the referrers you want in the printed output. A new workbook is "
+        "built containing ONLY those referrers (re-packed so page breaks match "
+        "the statements you selected). Use this instead of relying on the "
+        "combined workbook's page numbers."
+    )
+
+    df_all = st.session_state.df_cache
+    all_referrers = sorted(df_all["ReferBy"].unique().tolist())
+
+    sel_query = st.text_input(
+        "Filter referrer list (optional)",
+        key="sel_filter_query",
+    ).strip().upper()
+
+    visible = [r for r in all_referrers if sel_query in r] if sel_query else all_referrers
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        if st.button("Select all visible", key="sel_all_btn"):
+            st.session_state["selected_referrers"].update(visible)
+            st.rerun()
+    with col_b:
+        if st.button("Clear all selection", key="sel_clear_btn"):
+            st.session_state["selected_referrers"] = set()
+            st.session_state.selection_buf = None
+            st.rerun()
+
+    ref_stats = (
+        df_all.groupby("ReferBy")
+              .agg(Lines=("Rate", "size"), Total=("Rate", "sum"))
+              .reset_index()
+    )
+    stats_map = {
+        row["ReferBy"]: (int(row["Lines"]), float(row["Total"]))
+        for _, row in ref_stats.iterrows()
+    }
+
+    st.write(f"**Select referrers** ({len(visible)} shown, "
+             f"{len(st.session_state['selected_referrers'])} ticked)")
+    with st.container(height=320):
+        for r in visible:
+            n_lines, total = stats_map.get(r, (0, 0.0))
+            checked = r in st.session_state["selected_referrers"]
+            label = f"{r}  —  {n_lines} lines, ₹{total:,.0f}"
+            if st.checkbox(label, value=checked, key=f"sel_cb_{r}"):
+                st.session_state["selected_referrers"].add(r)
+            else:
+                st.session_state["selected_referrers"].discard(r)
+
+    selected = [r for r in all_referrers if r in st.session_state["selected_referrers"]]
+
+    if not selected:
+        st.info("Tick at least one referrer to build a filtered report.")
+    else:
+        sel_total = sum(stats_map[r][1] for r in selected if r in stats_map)
+        st.success(
+            f"✅ **{len(selected)}** referrer(s) selected — "
+            f"combined Rate **₹{sel_total:,.0f}**."
+        )
+
+        if st.button("Build filtered report", type="primary", key="build_filtered_btn"):
+            with st.spinner("Building filtered workbook…"):
+                try:
+                    ref_groups_all = sorted(
+                        df_all.groupby("ReferBy", sort=False),
+                        key=lambda x: x[1]["Rate"].sum(),
+                        reverse=True,
+                    )
+                    period_text = (
+                        st.session_state.get("period_text_input")
+                        or default_period_text()
+                    )
+                    wb_sel = build_workbook_for_selection(
+                        df_all, ref_groups_all, period_text,
+                        selected_names=selected,
+                    )
+                    buf_sel = io.BytesIO()
+                    wb_sel.save(buf_sel)
+                    buf_sel.seek(0)
+                    st.session_state.selection_buf = buf_sel.getvalue()
+                    st.session_state["_selection_names"] = selected
+                except Exception as e:
+                    st.error(f"Could not build filtered report: {e}")
+
+        if st.session_state.selection_buf is not None:
+            st.download_button(
+                label="⬇️ Download filtered report (.xlsx) — selected referrers only",
+                data=st.session_state.selection_buf,
+                file_name="Commission_Report_Selected.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download_filtered_report",
+            )
+
+# ---------------- individual referrer download ----------------
+if st.session_state.df_cache is not None:
+    st.divider()
+    st.subheader("Individual Referrer Statement")
+    st.caption("Pick a referrer to download a single-sheet XLSX containing only "
+               "that referrer's statement, in the same layout as the combined report.")
+
+    df = st.session_state.df_cache
+    referrer_list = sorted(df["ReferBy"].unique().tolist())
+
+    if not referrer_list:
+        st.warning("No referrers available in the loaded data.")
+    else:
+        dataset_id = (
+            st.session_state.get("source_name", ""),
+            int(len(df)),
+        )
+
+        if st.session_state.get("_referrer_dataset_id") != dataset_id:
+            st.session_state.pop("referrer_pick", None)
+            st.session_state.pop("referrer_search_query", None)
+            st.session_state["_referrer_dataset_id"] = dataset_id
+
+        query = st.text_input(
+            "Search referrer (optional)",
+            key="referrer_search_query",
+        ).strip().upper()
+
+        filtered = [r for r in referrer_list if query in r] if query else referrer_list
+
+        if not filtered:
+            st.warning("No referrer matches your search.")
+        else:
+            current = st.session_state.get("referrer_pick")
+            idx = filtered.index(current) if current in filtered else 0
+
+            selected_ref = st.selectbox(
+                "Select referrer",
+                options=filtered,
+                index=idx,
+                key="referrer_pick",
+            )
+
+            if selected_ref:
+                df_one = df[df["ReferBy"] == selected_ref].reset_index(drop=True)
+
+                if df_one.empty:
+                    st.warning(f"No rows found for {selected_ref}.")
+                else:
+                    amb_rows  = int((df_one["Ambulance"] > 0).sum())
+                    amb_total = float(df_one["Ambulance"].sum())
+
+                    col1, col2, col3, col4 = st.columns(4)
+                    with col1:
+                        st.metric("Line items", f"{len(df_one):,}")
+                    with col2:
+                        st.metric("Total Rate (₹)", f"{df_one['Rate'].sum():,.0f}")
+                    with col3:
+                        st.metric("Ambulance rows", f"{amb_rows:,}")
+                    with col4:
+                        st.metric("Ambulance ₹", f"{amb_total:,.0f}")
+
+                    with st.expander("Preview rows"):
+                        st.dataframe(
+                            df_one[["BillDate", "PatientName", "TestName",
+                                    "PatientRate", "Ambulance",
+                                    "DiscPercent", "CutRate", "Rate"]],
+                            hide_index=True,
+                            use_container_width=True,
+                        )
+
+                    _sorted_all = sorted(
+                        df.groupby("ReferBy", sort=False),
+                        key=lambda x: x[1]["Rate"].sum(),
+                        reverse=True,
+                    )
+                    _serial = next(
+                        (i + 1 for i, (n, _) in enumerate(_sorted_all) if n == selected_ref),
+                        "",
+                    )
+                    wb_one = build_individual_workbook(
+                        selected_ref,
+                        df_one,
+                        period_from_dates(df["BillDate"])
+                        or st.session_state.get("period_text_input", default_period_text()),
+                        serial=_serial,
+                    )
+                    buf_one = io.BytesIO()
+                    wb_one.save(buf_one)
+                    buf_one.seek(0)
+
+                    safe_fname = re.sub(r"[^A-Za-z0-9._-]", "_", selected_ref)[:60]
+                    st.download_button(
+                        label=f"⬇️ Download statement for {selected_ref} (.xlsx)",
+                        data=buf_one.getvalue(),
+                        file_name=f"{safe_fname}_Commission_Statement.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key=f"download_individual_{safe_fname}",
+                    )
 
 if st.session_state.df_cache is not None:
     st.divider()
@@ -820,107 +1248,6 @@ if st.session_state.df_cache is not None:
                 use_container_width=True,
                 hide_index=True,
             )
-
-# ---------------- individual referrer download ----------------
-if st.session_state.df_cache is not None:
-    st.divider()
-    st.subheader("Individual Referrer Statement")
-    st.caption("Pick a referrer to download a single-sheet XLSX containing only "
-               "that referrer's statement, in the same layout as the combined report.")
-
-    df = st.session_state.df_cache
-    referrer_list = sorted(df["ReferBy"].unique().tolist())
-
-    if not referrer_list:
-        st.warning("No referrers available in the loaded data.")
-    else:
-        dataset_id = (
-            st.session_state.get("source_name", ""),
-            int(len(df)),
-        )
-
-        if st.session_state.get("_referrer_dataset_id") != dataset_id:
-            st.session_state.pop("referrer_pick", None)
-            st.session_state.pop("referrer_search_query", None)
-            st.session_state["_referrer_dataset_id"] = dataset_id
-
-        query = st.text_input(
-            "Search referrer (optional)",
-            key="referrer_search_query",
-        ).strip().upper()
-
-        filtered = [r for r in referrer_list if query in r] if query else referrer_list
-
-        if not filtered:
-            st.warning("No referrer matches your search.")
-        else:
-            current = st.session_state.get("referrer_pick")
-            idx = filtered.index(current) if current in filtered else 0
-
-            selected = st.selectbox(
-                "Select referrer",
-                options=filtered,
-                index=idx,
-                key="referrer_pick",
-            )
-
-            if selected:
-                df_one = df[df["ReferBy"] == selected].reset_index(drop=True)
-
-                if df_one.empty:
-                    st.warning(f"No rows found for {selected}.")
-                else:
-                    amb_rows  = int((df_one["Ambulance"] > 0).sum())
-                    amb_total = float(df_one["Ambulance"].sum())
-
-                    col1, col2, col3, col4 = st.columns(4)
-                    with col1:
-                        st.metric("Line items", f"{len(df_one):,}")
-                    with col2:
-                        st.metric("Total Rate (₹)", f"{df_one['Rate'].sum():,.0f}")
-                    with col3:
-                        st.metric("Ambulance rows", f"{amb_rows:,}")
-                    with col4:
-                        st.metric("Ambulance ₹", f"{amb_total:,.0f}")
-
-                    with st.expander("Preview rows"):
-                        st.dataframe(
-                            df_one[["BillDate", "PatientName", "TestName",
-                                    "PatientRate", "Ambulance",
-                                    "DiscPercent", "CutRate", "Rate"]],
-                            hide_index=True,
-                            use_container_width=True,
-                        )
-
-                    # Derive serial from the same sort order used on the Index page.
-                    _sorted_all = sorted(
-                        df.groupby("ReferBy", sort=False),
-                        key=lambda x: x[1]["Rate"].sum(),
-                        reverse=True,
-                    )
-                    _serial = next(
-                        (i + 1 for i, (n, _) in enumerate(_sorted_all) if n == selected),
-                        "",
-                    )
-                    wb_one = build_individual_workbook(
-                        selected,
-                        df_one,
-                        period_from_dates(df["BillDate"])
-                        or st.session_state.get("period_text_input", default_period_text()),
-                        serial=_serial,
-                    )
-                    buf_one = io.BytesIO()
-                    wb_one.save(buf_one)
-                    buf_one.seek(0)
-
-                    safe_fname = re.sub(r"[^A-Za-z0-9._-]", "_", selected)[:60]
-                    st.download_button(
-                        label=f"⬇️ Download statement for {selected} (.xlsx)",
-                        data=buf_one.getvalue(),
-                        file_name=f"{safe_fname}_Commission_Statement.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key=f"download_individual_{safe_fname}",
-                    )
 
 st.divider()
 st.caption("Rate = Percent Cut − Discount, floored at 0. Ambulance charges "
