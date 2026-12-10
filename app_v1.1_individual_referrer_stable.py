@@ -62,8 +62,9 @@ def update_period_from_data():
             pass
 
 
-ROWS_PER_PAGE  = 38
-BLOCK_OVERHEAD = 6
+# Tuned for A4 portrait with 0.4" top/bottom margins.
+ROWS_PER_PAGE  = 49
+BLOCK_OVERHEAD = 5
 XL_THRESHOLD   = 20
 
 # ---------- statement styling ----------
@@ -90,7 +91,8 @@ RIGHT  = Alignment(horizontal="right",  vertical="center")
 HEADERS    = ["S.No", "Date", "Patient Name", "Investigation Done",
               "Investigation Charge", "Ambulance", "Discount",
               "Percent Cut", "Rate"]
-COL_WIDTHS = [6, 12, 18, 30, 12, 11, 10, 11, 10]
+# Widened column 4 and 5 to prevent text clipping
+COL_WIDTHS = [6, 12, 20, 34, 14, 11, 10, 11, 10]
 LONG_TEST_CHARS = 25
 
 # ---------- referrer normalization ----------
@@ -754,13 +756,6 @@ def _setup_statement_sheet(ws, single_block_sheet=False):
 def _build_workbook(chosen_groups, period_text, pack_multiple_per_page=True):
     """
     Core builder used by BOTH the full report and the filtered report.
-
-    pack_multiple_per_page=True  → blocks share a printed page while they fit
-                                   within ROWS_PER_PAGE; a page break is
-                                   inserted only when the next block would
-                                   overflow. (Used by the filtered report.)
-    pack_multiple_per_page=False → every block gets its own printed page.
-                                   (Used by the full combined report.)
     """
     packed = pack_referrers(chosen_groups)
     serial_map = {name: i + 1 for i, (name, _) in enumerate(chosen_groups)}
@@ -774,30 +769,23 @@ def _build_workbook(chosen_groups, period_text, pack_multiple_per_page=True):
         ws = wb.create_sheet(sn)
         _setup_statement_sheet(ws, single_block_sheet=(len(group) == 1))
 
-        row = 1              # next free row in the sheet
-        page_used = 0        # rows consumed on the current printed page
+        if pack_multiple_per_page:
+            # For the filtered report, we remove the single-block constraint 
+            # and let Excel fit multiple blocks per page naturally.
+            ws.page_setup.fitToHeight = 1 
+            if len(group) > 1:
+                ws.print_title_rows = None
 
+        row = 1
         for idx_in_group, (referrer, g) in enumerate(group):
-            block_height = BLOCK_OVERHEAD + len(g)
-
-            if pack_multiple_per_page:
-                # Start a new page only if this block won't fit on the
-                # current page AND the page already has content.
-                if page_used > 0 and page_used + block_height > ROWS_PER_PAGE:
-                    ws.row_breaks.append(Break(id=row - 1))
-                    page_used = 0
-            else:
-                # One block per page: break before every block except the first.
-                if idx_in_group > 0:
-                    ws.row_breaks.append(Break(id=row - 1))
-                    page_used = 0
+            if not pack_multiple_per_page and idx_in_group > 0:
+                ws.row_breaks.append(Break(id=row - 1))
 
             row, hr = write_block(
                 ws, row, referrer, g, period_text,
                 serial=serial_map.get(referrer, ""),
             )
             sheet_map[referrer] = (sn, hr - 2)
-            page_used += block_height
 
     write_index(idx, chosen_groups, sheet_map, period_text, serial_map)
     return wb
@@ -809,7 +797,7 @@ def build_workbook(df, ref_groups, packed, period_text):
 
 
 def build_workbook_for_selection(df, ref_groups, period_text, selected_names=None):
-    """Filtered report — pack multiple referrers onto one printed page when they fit."""
+    """Filtered report — pack multiple referrers onto one printed page naturally."""
     if selected_names is None:
         chosen = ref_groups
     else:
@@ -1028,10 +1016,8 @@ if st.session_state.df_cache is not None:
     st.subheader("🖨️ Build a print-ready report for selected referrers")
     st.caption(
         "Tick the referrers you want in the printed output. A new workbook is "
-        "built containing ONLY those referrers. Multiple referrers are packed "
-        "onto the same printed page while they fit, so 7–8 small statements "
-        "can share one page; a page break is inserted only when the next "
-        "block would overflow."
+        "built containing ONLY those referrers. Excel will automatically fit "
+        "up to 8 single-line statements (or fewer larger ones) on a single page."
     )
 
     df_all = st.session_state.df_cache
