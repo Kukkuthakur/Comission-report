@@ -792,12 +792,12 @@ def _build_workbook(chosen_groups, period_text, pack_multiple_per_page=True):
 
 
 def build_workbook(df, ref_groups, packed, period_text):
-    """Full combined report — one block per printed page (unchanged)."""
-    return _build_workbook(ref_groups, period_text, pack_multiple_per_page=False)
+    """Full combined report — uses identical packing to the filtered report."""
+    return _build_workbook(ref_groups, period_text, pack_multiple_per_page=True)
 
 
 def build_workbook_for_selection(df, ref_groups, period_text, selected_names=None):
-    """Filtered report — pack multiple referrers onto one printed page naturally."""
+    """Filtered report — identical packing to the full report."""
     if selected_names is None:
         chosen = ref_groups
     else:
