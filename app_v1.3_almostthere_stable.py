@@ -38,13 +38,27 @@ DEFAULT_PERIOD = default_period_text()
 
 
 def update_period_from_data():
-    """Callback to update the period text BEFORE the widget re-renders."""
-    if "df_cache" in st.session_state and st.session_state.df_cache is not None:
-        df = st.session_state.df_cache
-        data_period = period_from_dates(df["BillDate"])
-        # Only auto-override if the user hasn't manually typed a custom period
-        if st.session_state.get("period_text_input") in ("", DEFAULT_PERIOD):
+    """
+    Callback that runs BEFORE the script re-executes (fires on Generate click).
+    It parses the raw source file and writes the derived period into
+    st.session_state so the next rerun picks it up.
+    """
+    raw_bytes = st.session_state.get("raw_bytes")
+    source_name = st.session_state.get("source_name", "file.xls")
+    if not raw_bytes:
+        return
+    try:
+        df = load_source(raw_bytes, source_name)
+    except Exception:
+        return
+    if df.empty or "BillDate" not in df.columns:
+        return
+    data_period = period_from_dates(df["BillDate"])
+    if data_period and data_period != st.session_state.get("period_text_input"):
+        try:
             st.session_state["period_text_input"] = data_period
+        except Exception:
+            pass
 
 
 ROWS_PER_PAGE  = 38
@@ -117,8 +131,10 @@ def parse_date(v):
 
 
 def compute_rate(cut, disc, amb):
-    a = amb if amb == 100 else 0
-    return max(cut - disc - a, 0.0)
+    # Ambulance charges are borne by the lab and are NOT deducted from
+    # the referrer's commission. They are shown on the statement for
+    # transparency only. Rate = Percent Cut − Discount (floored at 0).
+    return max(cut - disc, 0.0)
 
 
 def load_source(raw_bytes, filename="file.xls"):
@@ -174,7 +190,7 @@ def load_source(raw_bytes, filename="file.xls"):
     # Capture the original Rate column before dropping it, so we can audit it later
     if "Rate" in df.columns:
         df["_orig_file_rate"] = df["Rate"].apply(clean_money)
-        
+
     for c in ["Rate", "Profit"]:
         if c in df.columns:
             df = df.drop(columns=[c])
@@ -283,29 +299,31 @@ def pack_referrers(ref_groups):
     return sheets
 
 
-def write_index(ws, ref_groups, sheet_map, period_text):
-    FONT_IDX_TITLE  = Font(name="Calibri", size=14, bold=True)
-    FONT_IDX_HEADER = Font(name="Calibri", size=9, bold=True, color="FFFFFF")
-    FONT_IDX_BODY   = Font(name="Calibri", size=9)
-    FONT_IDX_TOTAL  = Font(name="Calibri", size=9, bold=True)
-    FONT_IDX_LINK   = Font(name="Calibri", size=9, color="0563C1", underline="single")
+def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
+    # Fonts bumped +2pt (9 -> 11) for legibility; row heights scaled up.
+    FONT_IDX_TITLE  = Font(name="Calibri", size=16, bold=True)
+    FONT_IDX_HEADER = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    FONT_IDX_BODY   = Font(name="Calibri", size=11)
+    FONT_IDX_TOTAL  = Font(name="Calibri", size=11, bold=True)
+    FONT_IDX_LINK   = Font(name="Calibri", size=11, color="0563C1", underline="single")
 
-    IDX_HEADERS = ["Referrer", "Lines", "Rate (₹)",
+    IDX_HEADERS = ["S.No", "Referrer", "Lines", "Rate (₹)",
                    "S/A", "F/NF", "D/ND", "ONLINE", "Go"]
 
     ws["A1"] = f"Commission Report Index — {period_text}"
     ws["A1"].font = FONT_IDX_TITLE
     ws.merge_cells("A1:Q1")
-    ws.row_dimensions[1].height = 20
+    ws.row_dimensions[1].height = 24
 
-    table_starts = [1, 10]
+    table_starts = [1, 11]
 
-    block_widths = [26, 7, 11, 6, 7, 7, 9, 5]
+    # Slightly wider columns so 11pt text doesn't wrap excessively.
+    block_widths = [6, 28, 8, 12, 6, 8, 8, 10, 5]
     col_widths = {}
     for start in table_starts:
         for off, w in enumerate(block_widths):
             col_widths[start + off] = w
-    col_widths[9] = 2
+    col_widths[10] = 2
     for c, w in col_widths.items():
         ws.column_dimensions[get_column_letter(c)].width = w
 
@@ -327,51 +345,58 @@ def write_index(ws, ref_groups, sheet_map, period_text):
             c.fill = FILL_HEADER
             c.alignment = CENTER
             c.border = BORDER
-        ws.row_dimensions[header_row].height = 14
+        ws.row_dimensions[header_row].height = 17
 
         r = start_row
         for name, g in group:
             sn, fr = sheet_map[name]
+            serial = serial_map.get(name, "")
 
-            c = ws.cell(row=r, column=start_col, value=name)
-            c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = LEFT
-
-            c = ws.cell(row=r, column=start_col + 1, value=len(g))
+            c = ws.cell(row=r, column=start_col, value=serial)
             c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = CENTER
 
-            c = ws.cell(row=r, column=start_col + 2, value=float(g["Rate"].sum()))
+            c = ws.cell(row=r, column=start_col + 1, value=name)
+            c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = LEFT
+
+            c = ws.cell(row=r, column=start_col + 2, value=len(g))
+            c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = CENTER
+
+            c = ws.cell(row=r, column=start_col + 3, value=float(g["Rate"].sum()))
             c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = RIGHT
             c.number_format = "#,##0"
 
-            for i in range(3, 7):
+            for i in range(4, 8):
                 c = ws.cell(row=r, column=start_col + i, value=None)
                 c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = CENTER
 
-            link = ws.cell(row=r, column=start_col + 7, value="►")
+            link = ws.cell(row=r, column=start_col + 8, value="►")
             link.hyperlink = f"#'{sn}'!A{fr}"
             link.font = FONT_IDX_LINK; link.border = BORDER; link.alignment = CENTER
 
-            ws.row_dimensions[r].height = 11
+            ws.row_dimensions[r].height = 14
             grand_total += float(g["Rate"].sum())
             grand_items += len(g)
             r += 1
 
-        c = ws.cell(row=r, column=start_col, value="SUBTOTAL")
+        c = ws.cell(row=r, column=start_col, value="")
+        c.fill = FILL_TOTAL; c.border = BORDER
+
+        c = ws.cell(row=r, column=start_col + 1, value="SUBTOTAL")
         c.font = FONT_IDX_TOTAL; c.fill = FILL_TOTAL
         c.border = BORDER; c.alignment = LEFT
 
-        c = ws.cell(row=r, column=start_col + 1,
+        c = ws.cell(row=r, column=start_col + 2,
                     value=sum(len(g) for _, g in group))
         c.font = FONT_IDX_TOTAL; c.fill = FILL_TOTAL
         c.border = BORDER; c.alignment = CENTER
 
-        c = ws.cell(row=r, column=start_col + 2,
+        c = ws.cell(row=r, column=start_col + 3,
                     value=sum(float(g["Rate"].sum()) for _, g in group))
         c.font = FONT_IDX_TOTAL; c.fill = FILL_TOTAL
         c.border = BORDER; c.alignment = RIGHT
         c.number_format = "#,##0"
 
-        for i in range(3, 8):
+        for i in range(4, 9):
             c = ws.cell(row=r, column=start_col + i)
             c.fill = FILL_TOTAL; c.border = BORDER
 
@@ -380,13 +405,13 @@ def write_index(ws, ref_groups, sheet_map, period_text):
     ws.cell(row=last_row + 1, column=2, value=grand_items)
     c = ws.cell(row=last_row + 1, column=3, value=grand_total)
     c.number_format = "#,##0"
-    for j in range(1, 9):
+    for j in range(1, 10):
         cc = ws.cell(row=last_row + 1, column=j)
         cc.font = FONT_IDX_TOTAL
         cc.fill = FILL_TOTAL
         cc.border = BORDER
-        cc.alignment = CENTER if j in (2, 4, 5, 6, 7, 8) else (LEFT if j == 1 else RIGHT)
-    ws.row_dimensions[last_row + 1].height = 14
+        cc.alignment = CENTER if j in (3, 5, 6, 7, 8, 9) else (LEFT if j in (1, 2) else RIGHT)
+    ws.row_dimensions[last_row + 1].height = 17
 
     ws.freeze_panes = "A3"
 
@@ -400,10 +425,10 @@ def write_index(ws, ref_groups, sheet_map, period_text):
     ws.page_margins.top = 0.4
     ws.page_margins.bottom = 0.4
     ws.print_options.horizontalCentered = True
-    ws.print_area = f"A1:Q{last_row + 1}"
+    ws.print_area = f"A1:R{last_row + 1}"
 
 
-def write_block(ws, start_row, referrer, df, period_text):
+def write_block(ws, start_row, referrer, df, period_text, serial=""):
     r = start_row
 
     ws.cell(row=r, column=1, value=referrer)
@@ -419,7 +444,8 @@ def write_block(ws, start_row, referrer, df, period_text):
     ws.row_dimensions[r].height = 14
     r += 1
 
-    ws.cell(row=r, column=1, value=period_text)
+    period_display = f"{serial}. {period_text}" if serial != "" else period_text
+    ws.cell(row=r, column=1, value=period_display)
     ws.cell(row=r, column=1).font = FONT_PERIOD
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=9)
     ws.row_dimensions[r].height = 12
@@ -437,7 +463,8 @@ def write_block(ws, start_row, referrer, df, period_text):
 
     for i, (_, row) in enumerate(df.iterrows(), 1):
         amb = row["Ambulance"]
-        amb_disp = -100 if amb and amb != 0 else ""
+        # Show the actual ambulance charge (not deducted from Rate).
+        amb_disp = amb if amb else ""
         test_name = str(row["TestName"])
         test_font = FONT_BODY_SM if len(test_name) > LONG_TEST_CHARS else FONT_BODY
 
@@ -490,6 +517,10 @@ def build_workbook(df, ref_groups, packed, period_text):
     idx = wb.create_sheet("Index")
     sheet_map = {}
 
+    # Serial numbers follow the same order as ref_groups (which is the
+    # Index-page order — descending total rate).
+    serial_map = {name: i + 1 for i, (name, _) in enumerate(ref_groups)}
+
     for sn, group in packed:
         ws = wb.create_sheet(sn)
         for i, w in enumerate(COL_WIDTHS, 1):
@@ -511,14 +542,17 @@ def build_workbook(df, ref_groups, packed, period_text):
 
         row = 1
         for referrer, g in group:
-            row, hr = write_block(ws, row, referrer, g, period_text)
+            row, hr = write_block(
+                ws, row, referrer, g, period_text,
+                serial=serial_map.get(referrer, ""),
+            )
             sheet_map[referrer] = (sn, hr - 2)
 
-    write_index(idx, ref_groups, sheet_map, period_text)
+    write_index(idx, ref_groups, sheet_map, period_text, serial_map)
     return wb
 
 
-def build_individual_workbook(referrer, df_one, period_text):
+def build_individual_workbook(referrer, df_one, period_text, serial=""):
     wb = Workbook()
     ws = wb.active
     safe_name = re.sub(r"[\[\]:*?/\\]", "-", str(referrer))[:31]
@@ -539,7 +573,7 @@ def build_individual_workbook(referrer, df_one, period_text):
     ws.page_margins.bottom = 0.4
     ws.print_title_rows = "1:3"
 
-    write_block(ws, 1, referrer, df_one, period_text)
+    write_block(ws, 1, referrer, df_one, period_text, serial=serial)
     return wb
 
 
@@ -563,7 +597,14 @@ if "df_cache"    not in st.session_state: st.session_state.df_cache    = None
 if "period_text_input" not in st.session_state:
     st.session_state["period_text_input"] = default_period_text()
 
-period_text = st.text_input("Report period", key="period_text_input")
+# Apply any pending period reset BEFORE the widget renders.
+# (Streamlit forbids assigning to a widget key after the widget has run
+#  in the same script execution.)
+if st.session_state.pop("_reset_period_pending", False):
+    st.session_state["period_text_input"] = DEFAULT_PERIOD
+    st.rerun()
+
+st.text_input("Report period", key="period_text_input")
 
 st.subheader("Option 1 — Upload")
 uploaded = st.file_uploader("Choose your Excel file",
@@ -576,6 +617,7 @@ if uploaded is not None:
         st.session_state.source_name = uploaded.name
         st.session_state.report_buf  = None
         st.session_state.df_cache    = None
+        st.session_state["_reset_period_pending"] = True
         st.session_state.pop("_referrer_dataset_id", None)
 
 st.subheader("Option 2 — Google Drive / Sheets link")
@@ -593,6 +635,7 @@ if st.button("Fetch from Drive", key="fetch_drive_btn"):
                 st.session_state.source_name = "drive_file.xls"
                 st.session_state.report_buf  = None
                 st.session_state.df_cache    = None
+                st.session_state["_reset_period_pending"] = True
                 st.session_state.pop("_referrer_dataset_id", None)
                 st.success("File fetched successfully.")
             except Exception as e:
@@ -626,7 +669,7 @@ if st.session_state.raw_bytes is not None:
                 st.warning("No rows found after cleaning. Check your file.")
                 st.stop()
 
-            period_text = st.session_state["period_text_input"]
+            period_text = st.session_state.get("period_text_input") or default_period_text()
 
             ref_groups = sorted(
                 df.groupby("ReferBy", sort=False),
@@ -648,14 +691,30 @@ if st.session_state.raw_bytes is not None:
 
             computed_total = float(df["Rate"].sum())
 
-            # Anomaly detection: compare source Rate to calculated Rate using a unique key
+            # Anomaly detection: compare the source file's Rate against the
+            # expected commission. Because ambulance is no longer deducted,
+            # a row is only flagged when the source Rate matches NEITHER the
+            # new rule (no ambulance deduction) nor the old rule (ambulance
+            # deducted when exactly 100). That way the intentional formula
+            # change does not produce false positives, while genuine data
+            # entry errors still surface.
             anomalies = []
             if "_orig_file_rate" in df.columns:
                 df_audit = df.copy()
-                
-                # Find mathematically different rates
-                diff_mask = (df_audit["_orig_file_rate"] - df_audit["Rate"]).abs() > 0.01
-                
+
+                amb_comp = df_audit["Ambulance"].apply(
+                    lambda a: 100.0 if a == 100 else 0.0
+                )
+                legacy_rate = (
+                    df_audit["CutRate"] - df_audit["DiscPercent"] - amb_comp
+                ).clip(lower=0)
+                new_rate = df_audit["Rate"]
+                orig = df_audit["_orig_file_rate"]
+
+                diff_new = (orig - new_rate).abs() > 0.01
+                diff_legacy = (orig - legacy_rate).abs() > 0.01
+                diff_mask = diff_new & diff_legacy  # matches neither rule
+
                 if diff_mask.any():
                     anomaly_df = df_audit[diff_mask].copy()
                     anomaly_df = anomaly_df.rename(columns={
@@ -664,10 +723,10 @@ if st.session_state.raw_bytes is not None:
                         "ReferBy": "Referrer"
                     })
                     anomalies = anomaly_df[
-                        ["Referrer", "BillDate", "PatientName", "TestName", 
+                        ["Referrer", "BillDate", "PatientName", "TestName",
                          "CutRate", "DiscPercent", "File_Rate", "App_Rate"]
                     ].to_dict("records")
-                    
+
                 # Clean up the helper column so it doesn't show in the app UI
                 df = df.drop(columns=["_orig_file_rate"])
 
@@ -689,13 +748,14 @@ if st.session_state.raw_bytes is not None:
 if st.session_state.report_buf is not None:
     s = st.session_state.summary
     st.success(f"✅ Loaded **{s['rows']}** rows across **{s['referrers']}** referrers "
-               f"— period **{s.get('period', period_text)}**.")
+               f"— period **{s.get('period', st.session_state.get('period_text_input', ''))}**.")
     st.metric("Computed total Rate (₹)", f"{s['total_rate']:,.0f}")
 
     if s.get("anomalies"):
         st.error(f"⚠️ **Calculation Anomaly Detected!** The app found "
                  f"**{len(s['anomalies'])}** rows where the source file's "
-                 f"Rate differs from our calculated Rate.")
+                 f"Rate does not match the expected commission (it matches "
+                 f"neither the old nor the new ambulance rule).")
         with st.expander("🔍 View Anomaly Rows", expanded=True):
             st.dataframe(pd.DataFrame(s["anomalies"]),
                          use_container_width=True, hide_index=True)
@@ -832,10 +892,22 @@ if st.session_state.df_cache is not None:
                             use_container_width=True,
                         )
 
+                    # Derive serial from the same sort order used on the Index page.
+                    _sorted_all = sorted(
+                        df.groupby("ReferBy", sort=False),
+                        key=lambda x: x[1]["Rate"].sum(),
+                        reverse=True,
+                    )
+                    _serial = next(
+                        (i + 1 for i, (n, _) in enumerate(_sorted_all) if n == selected),
+                        "",
+                    )
                     wb_one = build_individual_workbook(
                         selected,
                         df_one,
-                        st.session_state["period_text_input"],
+                        period_from_dates(df["BillDate"])
+                        or st.session_state.get("period_text_input", default_period_text()),
+                        serial=_serial,
                     )
                     buf_one = io.BytesIO()
                     wb_one.save(buf_one)
@@ -851,4 +923,6 @@ if st.session_state.df_cache is not None:
                     )
 
 st.divider()
-st.caption("Rate = PercentCut − Disc − Ambulance (ambulance only when 100), floored at 0.")
+st.caption("Rate = Percent Cut − Discount, floored at 0. Ambulance charges "
+           "are shown for reference only and are NOT deducted from the "
+           "referrer's commission.")
