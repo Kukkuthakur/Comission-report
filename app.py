@@ -92,7 +92,6 @@ RIGHT  = Alignment(horizontal="right",  vertical="center")
 HEADERS    = ["S.No", "Date", "Patient Name", "Investigation Done",
               "Investigation Charge", "Ambulance", "Discount",
               "Percent Cut", "Rate"]
-# Widened column 4 and 5 to prevent text clipping
 COL_WIDTHS = [6, 12, 20, 34, 14, 11, 10, 11, 10]
 LONG_TEST_CHARS = 25
 
@@ -170,8 +169,6 @@ _DATE_RE    = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$")
 _MONEY_RE   = re.compile(r"^₹?-?\d+(?:\.\d+)?$")
 _PROFIT_RE  = re.compile(r"^₹(-?\d+(?:\.\d+)?)$")
 
-# Test-name prefixes used to find the ReferBy/TestName boundary in the
-# glued string. Extend this list if new test names appear.
 TEST_PREFIXES = (
     "USG ", "X-RAY ", "X RAY ", "TVS", "FOETAL ", "LEVEL ", "SCROTUM",
     "HIP/", "OBST", "PERIPHERAL ", "11 TO 14 ", "FOLLICULAR ",
@@ -201,7 +198,6 @@ def _split_dump_row(text):
     left_of_date  = rest[:date_match.start()]
     right_of_date = rest[date_match.end():]
 
-    # Age: "N Years [M Months]" / "N Months"
     age = ""
     age_match = re.search(
         r"(\d+\s*Years?(?:\s+\d+\s*Months?)?|\d+\s*Months?)\s*$",
@@ -211,14 +207,12 @@ def _split_dump_row(text):
         age = age_match.group(1).strip()
         left_of_date = left_of_date[:age_match.start()]
 
-    # Ambulance: small number glued before age
     amb = "0"
     amb_match = re.search(r"(\d{1,4}(?:\.\d{1,2})?)\s*$", left_of_date)
     if amb_match:
         amb = amb_match.group(1)
         left_of_date = left_of_date[:amb_match.start()]
 
-    # Mobile: exactly 10 digits
     mobile = ""
     mob_match = re.search(r"(\d{10})\s*$", left_of_date)
     if mob_match:
@@ -229,14 +223,12 @@ def _split_dump_row(text):
     if not patient_name:
         return None
 
-    # Profit: ₹-prefixed at end
     pm = re.search(r"₹(-?\d+(?:\.\d+)?)\s*$", right_of_date)
     if not pm:
         return None
     profit = pm.group(1)
     right_of_date = right_of_date[:pm.start()]
 
-    # Trailing three numbers: CutRate, DiscPercent, PatientRate
     nums = re.findall(r"(\d+(?:\.\d+)?)", right_of_date)
     if len(nums) < 3:
         return None
@@ -299,8 +291,6 @@ def _parse_single_column_dump(df, filename="file.xls"):
 
     out = pd.DataFrame(parsed)
 
-    # Build referrer vocabulary: for each row, strip the test-name prefix
-    # from the glued ref_and_test string.
     known = set()
     for s in out["ReferBy"]:
         s = s.strip()
@@ -332,7 +322,6 @@ def _parse_single_column_dump(df, filename="file.xls"):
 # Source loader
 # ------------------------------------------------------------------
 def _score_sheet(df):
-    """Return how many of the required canonical columns this sheet has."""
     cols = [str(c).strip() for c in df.columns]
     aliases = {
         "PatientName": ["PatientName", "Patient Name"],
@@ -392,7 +381,6 @@ def load_source(raw_bytes, filename="file.xls"):
 
     df.columns = [str(c).strip() for c in df.columns]
 
-    # Single glued column → use the dedicated dump parser.
     if len(df.columns) == 1:
         df = _parse_single_column_dump(df, filename)
     else:
@@ -428,7 +416,6 @@ def load_source(raw_bytes, filename="file.xls"):
             "*source* file instead (the original Dr_CommissionReport export)."
         )
 
-    # Capture the original Rate column before dropping it, so we can audit it.
     if "Rate" in df.columns:
         df["_orig_file_rate"] = df["Rate"].apply(clean_money)
 
@@ -460,12 +447,10 @@ def load_source(raw_bytes, filename="file.xls"):
 
     df = df[df["ReferBy"].notna() & (df["ReferBy"] != "") & (df["ReferBy"] != "nan")]
 
-    # Signed Rate: may be negative (Discount > Percent Cut).
     df["Rate"] = df.apply(
         lambda r: compute_rate(r["CutRate"], r["DiscPercent"], r["Ambulance"]),
         axis=1,
     )
-    # Effective Rate used for all totals: negatives → 0.
     df["EffectiveRate"] = df["Rate"].apply(effective_rate)
 
     return df.reset_index(drop=True)
@@ -597,8 +582,6 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
         for name, g in group:
             sn, fr = sheet_map[name]
             serial = serial_map.get(name, "")
-
-            # Effective total (negatives treated as zero)
             eff_total = float(g["EffectiveRate"].sum())
 
             c = ws.cell(row=r, column=start_col, value=serial)
@@ -716,7 +699,7 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
         test_name = str(row["TestName"])
         test_font = FONT_BODY_SM if len(test_name) > LONG_TEST_CHARS else FONT_BODY
 
-        rate_val = row["Rate"]  # signed value (may be negative)
+        rate_val = row["Rate"]
 
         vals = [
             i,
@@ -735,7 +718,6 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
             if j == 4:
                 c.font = test_font
             elif j == 9 and isinstance(v, (int, float)) and v < 0:
-                # Highlight negative commission rows in red bold
                 c.font = FONT_NEG
             else:
                 c.font = FONT_BODY
@@ -748,7 +730,6 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
                 c.number_format = "#,##0"
         r += 1
 
-    # Total row uses EFFECTIVE rate (negatives treated as zero)
     ws.cell(row=r, column=1, value="Total")
     ws.cell(row=r, column=9, value=float(df["EffectiveRate"].sum()))
     for j in range(1, 10):
@@ -790,6 +771,13 @@ def _setup_statement_sheet(ws, single_block_sheet=False):
 def _build_workbook(chosen_groups, period_text, pack_multiple_per_page=True):
     """
     Core builder used by BOTH the full report and the filtered report.
+
+    Pagination rule:
+      * A sheet that contains ONE referrer block (XLn sheets, and any
+        single-block sheet) is allowed to flow over as many pages as
+        needed  → fitToHeight = 0, header rows 1:3 repeat on every page.
+      * A sheet that packs MULTIPLE small/medium blocks is squeezed onto
+        one page → fitToHeight = 1.
     """
     packed = pack_referrers(chosen_groups)
     serial_map = {name: i + 1 for i, (name, _) in enumerate(chosen_groups)}
@@ -800,13 +788,19 @@ def _build_workbook(chosen_groups, period_text, pack_multiple_per_page=True):
     sheet_map = {}
 
     for sn, group in packed:
-        ws = wb.create_sheet(sn)
-        _setup_statement_sheet(ws, single_block_sheet=(len(group) == 1))
+        is_single_block = (len(group) == 1)
 
-        if pack_multiple_per_page:
+        ws = wb.create_sheet(sn)
+        _setup_statement_sheet(ws, single_block_sheet=is_single_block)
+
+        if is_single_block:
+            # Large referrer → let Excel paginate naturally, repeat header.
+            ws.page_setup.fitToHeight = 0
+            ws.print_title_rows = "1:3"
+        else:
+            # Multiple small blocks packed together → one page.
             ws.page_setup.fitToHeight = 1
-            if len(group) > 1:
-                ws.print_title_rows = None
+            ws.print_title_rows = None
 
         row = 1
         for idx_in_group, (referrer, g) in enumerate(group):
@@ -824,12 +818,12 @@ def _build_workbook(chosen_groups, period_text, pack_multiple_per_page=True):
 
 
 def build_workbook(df, ref_groups, packed, period_text):
-    """Full combined report — uses identical packing to the filtered report."""
+    """Full combined report."""
     return _build_workbook(ref_groups, period_text, pack_multiple_per_page=True)
 
 
 def build_workbook_for_selection(df, ref_groups, period_text, selected_names=None):
-    """Filtered report — identical packing to the full report."""
+    """Filtered report."""
     if selected_names is None:
         chosen = ref_groups
     else:
@@ -962,9 +956,6 @@ if st.session_state.raw_bytes is not None:
             signed_total = float(df["Rate"].sum())
             neg_count = int((df["Rate"] < 0).sum())
 
-            # Anomaly detection: flag rows where the source Rate matches
-            # neither the new rule (no ambulance deduction) nor the legacy
-            # rule (ambulance deducted when exactly 100).
             anomalies = []
             if "_orig_file_rate" in df.columns:
                 df_audit = df.copy()
@@ -1332,9 +1323,7 @@ if st.session_state.df_cache is not None:
                 use_container_width=True,
                 hide_index=True,
             )
-            st.write(
-                "**Per-referrer impact of negative rows:**"
-            )
+            st.write("**Per-referrer impact of negative rows:**")
             neg_summary = (
                 neg_df.groupby("ReferBy")
                        .agg(Negative_Rows=("Rate", "size"),
