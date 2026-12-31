@@ -76,6 +76,7 @@ FONT_BODY    = Font(name="Calibri", size=10)
 FONT_BODY_SM = Font(name="Calibri", size=8)
 FONT_TOTAL   = Font(name="Calibri", size=10, bold=True)
 FONT_THANKS  = Font(name="Calibri", size=9, italic=True)
+FONT_NEG     = Font(name="Calibri", size=10, bold=True, color="C00000")
 
 FILL_HEADER  = PatternFill("solid", fgColor="305496")
 FILL_TOTAL   = PatternFill("solid", fgColor="D9E1F2")
@@ -134,10 +135,27 @@ def parse_date(v):
 
 
 def compute_rate(cut, disc, amb):
-    # Ambulance charges are borne by the lab and are NOT deducted from
-    # the referrer's commission. They are shown on the statement for
-    # transparency only. Rate = Percent Cut − Discount (floored at 0).
-    return max(cut - disc, 0.0)
+    """
+    Signed commission for display:
+        Rate = Percent Cut − Discount
+    May be NEGATIVE (when Discount > Percent Cut).
+    Negative rates are shown on the statement but are NOT deducted
+    from totals — see effective_rate().
+    """
+    return cut - disc
+
+
+def effective_rate(rate):
+    """Rate used for all totals: negatives are treated as zero."""
+    try:
+        return rate if rate > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def effective_series(series):
+    """Vectorised effective_rate over a pandas Series."""
+    return series.clip(lower=0)
 
 
 # ------------------------------------------------------------------
@@ -442,10 +460,14 @@ def load_source(raw_bytes, filename="file.xls"):
 
     df = df[df["ReferBy"].notna() & (df["ReferBy"] != "") & (df["ReferBy"] != "nan")]
 
+    # Signed Rate: may be negative (Discount > Percent Cut).
     df["Rate"] = df.apply(
         lambda r: compute_rate(r["CutRate"], r["DiscPercent"], r["Ambulance"]),
         axis=1,
     )
+    # Effective Rate used for all totals: negatives → 0.
+    df["EffectiveRate"] = df["Rate"].apply(effective_rate)
+
     return df.reset_index(drop=True)
 
 
@@ -576,6 +598,9 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
             sn, fr = sheet_map[name]
             serial = serial_map.get(name, "")
 
+            # Effective total (negatives treated as zero)
+            eff_total = float(g["EffectiveRate"].sum())
+
             c = ws.cell(row=r, column=start_col, value=serial)
             c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = CENTER
 
@@ -585,7 +610,7 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
             c = ws.cell(row=r, column=start_col + 2, value=len(g))
             c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = CENTER
 
-            c = ws.cell(row=r, column=start_col + 3, value=float(g["Rate"].sum()))
+            c = ws.cell(row=r, column=start_col + 3, value=eff_total)
             c.font = FONT_IDX_BODY; c.border = BORDER; c.alignment = RIGHT
             c.number_format = "#,##0"
 
@@ -598,7 +623,7 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
             link.font = FONT_IDX_LINK; link.border = BORDER; link.alignment = CENTER
 
             ws.row_dimensions[r].height = 14
-            grand_total += float(g["Rate"].sum())
+            grand_total += eff_total
             grand_items += len(g)
             r += 1
 
@@ -615,7 +640,7 @@ def write_index(ws, ref_groups, sheet_map, period_text, serial_map):
         c.border = BORDER; c.alignment = CENTER
 
         c = ws.cell(row=r, column=start_col + 3,
-                    value=sum(float(g["Rate"].sum()) for _, g in group))
+                    value=sum(float(g["EffectiveRate"].sum()) for _, g in group))
         c.font = FONT_IDX_TOTAL; c.fill = FILL_TOTAL
         c.border = BORDER; c.alignment = RIGHT
         c.number_format = "#,##0"
@@ -691,6 +716,8 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
         test_name = str(row["TestName"])
         test_font = FONT_BODY_SM if len(test_name) > LONG_TEST_CHARS else FONT_BODY
 
+        rate_val = row["Rate"]  # signed value (may be negative)
+
         vals = [
             i,
             row["BillDate"],
@@ -700,12 +727,18 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
             amb_disp,
             row["DiscPercent"],
             row["CutRate"],
-            row["Rate"],
+            rate_val,
         ]
         for j, v in enumerate(vals, 1):
             c = ws.cell(row=r, column=j, value=v)
-            c.font = test_font if j == 4 else FONT_BODY
             c.border = BORDER
+            if j == 4:
+                c.font = test_font
+            elif j == 9 and isinstance(v, (int, float)) and v < 0:
+                # Highlight negative commission rows in red bold
+                c.font = FONT_NEG
+            else:
+                c.font = FONT_BODY
             c.alignment = (
                 CENTER if j in (1, 2, 6)
                 else RIGHT if j in (5, 7, 8, 9)
@@ -715,8 +748,9 @@ def write_block(ws, start_row, referrer, df, period_text, serial=""):
                 c.number_format = "#,##0"
         r += 1
 
+    # Total row uses EFFECTIVE rate (negatives treated as zero)
     ws.cell(row=r, column=1, value="Total")
-    ws.cell(row=r, column=9, value=float(df["Rate"].sum()))
+    ws.cell(row=r, column=9, value=float(df["EffectiveRate"].sum()))
     for j in range(1, 10):
         c = ws.cell(row=r, column=j)
         c.font = FONT_TOTAL
@@ -770,9 +804,7 @@ def _build_workbook(chosen_groups, period_text, pack_multiple_per_page=True):
         _setup_statement_sheet(ws, single_block_sheet=(len(group) == 1))
 
         if pack_multiple_per_page:
-            # For the filtered report, we remove the single-block constraint 
-            # and let Excel fit multiple blocks per page naturally.
-            ws.page_setup.fitToHeight = 1 
+            ws.page_setup.fitToHeight = 1
             if len(group) > 1:
                 ws.print_title_rows = None
 
@@ -910,7 +942,7 @@ if st.session_state.raw_bytes is not None:
 
             ref_groups = sorted(
                 df.groupby("ReferBy", sort=False),
-                key=lambda x: x[1]["Rate"].sum(),
+                key=lambda x: x[1]["EffectiveRate"].sum(),
                 reverse=True,
             )
             packed = pack_referrers(ref_groups)
@@ -926,7 +958,9 @@ if st.session_state.raw_bytes is not None:
             wb.save(buf)
             buf.seek(0)
 
-            computed_total = float(df["Rate"].sum())
+            computed_total = float(df["EffectiveRate"].sum())
+            signed_total = float(df["Rate"].sum())
+            neg_count = int((df["Rate"] < 0).sum())
 
             # Anomaly detection: flag rows where the source Rate matches
             # neither the new rule (no ambulance deduction) nor the legacy
@@ -970,10 +1004,12 @@ if st.session_state.raw_bytes is not None:
                 "rows": int(len(df)),
                 "referrers": int(df["ReferBy"].nunique()),
                 "total_rate": computed_total,
+                "signed_total": signed_total,
+                "neg_count": neg_count,
                 "period": period_text,
                 "anomalies": anomalies,
                 "top": [
-                    (n, len(g), float(g["Rate"].sum()))
+                    (n, len(g), float(g["EffectiveRate"].sum()))
                     for n, g in ref_groups[:15]
                 ],
             }
@@ -983,7 +1019,15 @@ if st.session_state.report_buf is not None:
     s = st.session_state.summary
     st.success(f"✅ Loaded **{s['rows']}** rows across **{s['referrers']}** referrers "
                f"— period **{s.get('period', st.session_state.get('period_text_input', ''))}**.")
-    st.metric("Computed total Rate (₹)", f"{s['total_rate']:,.0f}")
+    st.metric("Computed total Rate (₹) — negatives treated as zero", f"{s['total_rate']:,.0f}")
+
+    if s.get("neg_count", 0) > 0:
+        st.warning(
+            f"⚠️ **{s['neg_count']}** line item(s) have a negative commission "
+            f"(Discount > Percent Cut). They are shown as negative values on "
+            f"the statement, but they are **not deducted** from the totals. "
+            f"Signed sum (for reference only) = ₹{s['signed_total']:,.0f}."
+        )
 
     if s.get("anomalies"):
         st.error(f"⚠️ **Calculation Anomaly Detected!** The app found "
@@ -1043,7 +1087,8 @@ if st.session_state.df_cache is not None:
 
     ref_stats = (
         df_all.groupby("ReferBy")
-              .agg(Lines=("Rate", "size"), Total=("Rate", "sum"))
+              .agg(Lines=("EffectiveRate", "size"),
+                   Total=("EffectiveRate", "sum"))
               .reset_index()
     )
     stats_map = {
@@ -1079,7 +1124,7 @@ if st.session_state.df_cache is not None:
                 try:
                     ref_groups_all = sorted(
                         df_all.groupby("ReferBy", sort=False),
-                        key=lambda x: x[1]["Rate"].sum(),
+                        key=lambda x: x[1]["EffectiveRate"].sum(),
                         reverse=True,
                     )
                     period_text = (
@@ -1158,16 +1203,25 @@ if st.session_state.df_cache is not None:
                 else:
                     amb_rows  = int((df_one["Ambulance"] > 0).sum())
                     amb_total = float(df_one["Ambulance"].sum())
+                    neg_cnt   = int((df_one["Rate"] < 0).sum())
 
                     col1, col2, col3, col4 = st.columns(4)
                     with col1:
                         st.metric("Line items", f"{len(df_one):,}")
                     with col2:
-                        st.metric("Total Rate (₹)", f"{df_one['Rate'].sum():,.0f}")
+                        st.metric("Total Rate (₹)",
+                                  f"{df_one['EffectiveRate'].sum():,.0f}")
                     with col3:
                         st.metric("Ambulance rows", f"{amb_rows:,}")
                     with col4:
-                        st.metric("Ambulance ₹", f"{amb_total:,.0f}")
+                        st.metric("Negative lines", f"{neg_cnt:,}")
+
+                    if neg_cnt > 0:
+                        st.caption(
+                            f"⚠️ {neg_cnt} line(s) have negative commission "
+                            f"(shown as negative, not deducted from total). "
+                            f"Signed sum = ₹{df_one['Rate'].sum():,.0f}."
+                        )
 
                     with st.expander("Preview rows"):
                         st.dataframe(
@@ -1180,7 +1234,7 @@ if st.session_state.df_cache is not None:
 
                     _sorted_all = sorted(
                         df.groupby("ReferBy", sort=False),
-                        key=lambda x: x[1]["Rate"].sum(),
+                        key=lambda x: x[1]["EffectiveRate"].sum(),
                         reverse=True,
                     )
                     _serial = next(
@@ -1252,7 +1306,50 @@ if st.session_state.df_cache is not None:
                 hide_index=True,
             )
 
+# ---------------- negative commission audit ----------------
+if st.session_state.df_cache is not None:
+    st.divider()
+    with st.expander("🔻 Negative Commission Audit — rows where Discount > Percent Cut",
+                     expanded=False):
+        df_neg = st.session_state.df_cache
+        neg_df = df_neg[df_neg["Rate"] < 0]
+
+        st.write(f"**Total negative-commission rows: {len(neg_df)}**")
+        if neg_df.empty:
+            st.info("No rows have a negative commission.")
+        else:
+            st.write(
+                "These rows are shown with a **negative Rate** on the statement "
+                "and are **excluded from totals** (treated as zero when summing)."
+            )
+            show_cols = [c for c in
+                         ["ReferBy", "BillDate", "PatientName", "TestName",
+                          "PatientRate", "Ambulance", "DiscPercent",
+                          "CutRate", "Rate"]
+                         if c in neg_df.columns]
+            st.dataframe(
+                neg_df[show_cols].reset_index(drop=True),
+                use_container_width=True,
+                hide_index=True,
+            )
+            st.write(
+                "**Per-referrer impact of negative rows:**"
+            )
+            neg_summary = (
+                neg_df.groupby("ReferBy")
+                       .agg(Negative_Rows=("Rate", "size"),
+                            Signed_Negative_Total=("Rate", "sum"))
+                       .sort_values("Signed_Negative_Total")
+                       .reset_index()
+                       .rename(columns={"ReferBy": "Referrer"})
+            )
+            st.dataframe(neg_summary, use_container_width=True, hide_index=True)
+
 st.divider()
-st.caption("Rate = Percent Cut − Discount, floored at 0. Ambulance charges "
-           "are shown for reference only and are NOT deducted from the "
-           "referrer's commission.")
+st.caption(
+    "Rate = Percent Cut − Discount (signed; may be negative). "
+    "Negative rates are displayed as-is but are **treated as zero** in all "
+    "totals (statement Total, Index Rate, Grand Total, and referrer totals). "
+    "Ambulance charges are shown for reference only and are NOT deducted "
+    "from the referrer's commission."
+)
